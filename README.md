@@ -6,7 +6,7 @@ Motion-controlled virtual Xbox 360 gamepad and input mapper for **Cricket 26** o
 
 ## Download (Windows `.exe`)
 
-Download the latest standalone **`Cricket26Bat.exe`** from the **[Releases](https://github.com/aryagowda002/xboxtoremote/releases)** page — no Python installation required (requires the **ViGEmBus** driver on Windows).
+Download the latest standalone **`Cricket26Bat.exe`** from the **[Releases](https://github.com/duval002/xboxtoremote/releases)** page — no Python installation required (requires the **ViGEmBus** driver on Windows).
 
 ### Quick Start
 1. Ensure **ViGEmBus** is installed (`ViGEmBusSetup_x64.msi` is also bundled in `vgamepad` if running from source).
@@ -36,7 +36,7 @@ Download the latest standalone **`Cricket26Bat.exe`** from the **[Releases](http
 ## Running from Source (Windows)
 
 ```powershell
-git clone https://github.com/aryagowda002/xboxtoremote.git
+git clone https://github.com/duval002/xboxtoremote.git
 cd xboxtoremote
 
 py -3 -m venv .venv
