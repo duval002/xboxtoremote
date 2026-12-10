@@ -27,8 +27,8 @@ APP_DIR = (
 DEFAULT_CONFIG_PATH = APP_DIR / "config.json"
 
 RESOLUTION_THRESHOLDS = {
-    "1080p": 75.0,
-    "4k": 140.0,
+    "1080p": 60.0,
+    "4k": 115.0,
 }
 
 SHOT_MODE_ORDER = ("NONE", "LT", "RT", "LB", "RB", "LT+RB")
@@ -101,18 +101,18 @@ DEFAULT_KEY_BUTTON_MAP = {
 
 # Timing & MetaShot swing integration constants
 PRE_SWING_COMMIT_DELAY = 0.010       # 10 ms lead only when modifier was not pre-committed
-SWING_WINDOW_SECONDS = 0.020         # 20 ms rolling burst window (matches / 0.02 speed scale)
+SWING_WINDOW_SECONDS = 0.032         # 32 ms active stroke lookback window
 SWING_CONFIRM_SECONDS = 0.010        # 10 ms forward-aligned confirm (cuts lag & stops rebound)
-ABS_GAP_RESET_SECONDS = 0.120        # Re-anchor absolute pointer after pause so wake never jumps
+ABS_TELEPORT_GAP_SECONDS = 0.450     # Only treat huge single-packet jumps as cursor wakeups
+ABS_TELEPORT_MAX_PX = 380.0
+MIN_NET_SWING_MAG = 2.5
 FOLLOW_THROUGH_GUARD_SECONDS = 0.140 # Settling time after stick returns to neutral
 ABORTABLE_SHOT_MIN_HOLD = 0.060      # Allow Run (A) / Cancel (B) to clear hold after 60 ms
-OK_JITTER_MUTE_SECONDS = 0.140       # Suppress gyro click-shake during + 140 ms after OK tap
+OK_JITTER_MUTE_SECONDS = 0.065       # Suppress click-shake while held + 65 ms after OK tap
 QUICK_TAP_MAX_SECONDS = 0.45         # Legacy tap-A max hold when ok_action == tap_A_hold_loft
 MIN_BUTTON_HOLD_DEFAULT = 0.065      # 4 frames @ 60Hz so button taps register yet allow double-taps
 MIN_BUTTON_HOLD_OVERRIDES = {"A": 0.075}
 DOUBLE_TAP_RELEASE_GAP = 0.018       # Clean gap when re-tapping before a delayed release finishes
-WHEEL_DETENT_THRESHOLD = 60          # Symmetric step threshold for standard & scaled remote wheels
-WHEEL_ACCUM_RESET_SECONDS = 0.250
 
 CALIBRATION_DURATION_SECONDS = 10.0
 CALIBRATION_NOISE_FLOOR = 15.0
@@ -141,7 +141,6 @@ _WM_RBUTTONDOWN = 0x0204
 _WM_RBUTTONUP = 0x0205
 _WM_MBUTTONDOWN = 0x0207
 _WM_MBUTTONUP = 0x0208
-_WM_MOUSEWHEEL = 0x020A
 _WM_KEYDOWN = 0x0100
 _WM_KEYUP = 0x0101
 _WM_SYSKEYDOWN = 0x0104
@@ -192,7 +191,6 @@ class BatConfig:
     auto_power_loft: bool
     power_loft_multiplier: float
     suppress_game_inputs: bool
-    scroll_action: str
     unmapped_keys: frozenset[str]
     shot_mode_keys: dict[str, str]
     mouse_button_map: dict[str, str]
@@ -204,8 +202,8 @@ def build_default_config_dict() -> dict:
     """Return default config.json values tuned for LG Magic Remote & Cricket 26."""
     return {
         "resolution_preset": "1080p",
-        "swing_threshold": 75,
-        "hold_time": 0.18,
+        "swing_threshold": 60,
+        "hold_time": 0.20,
         "cooldown": 0.35,
         "poll_hz": 125,
         "ok_action": "A",
@@ -213,7 +211,6 @@ def build_default_config_dict() -> dict:
         "auto_power_loft": True,
         "power_loft_multiplier": 2.0,
         "suppress_game_inputs": True,
-        "scroll_action": "cycle_shot_mode",
         "unmapped_keys": list(DEFAULT_UNMAPPED_KEYS),
         "shot_mode_keys": dict(DEFAULT_SHOT_MODE_KEYS),
         "mouse_button_map": dict(DEFAULT_MOUSE_BUTTON_MAP),
@@ -305,7 +302,7 @@ def load_config(path: Path) -> BatConfig:
     else:
         swing_threshold = float(raw_threshold)
 
-    hold_time = float(raw.get("hold_time", 0.18))
+    hold_time = float(raw.get("hold_time", 0.20))
     cooldown = float(raw.get("cooldown", 0.35))
     poll_hz = float(raw.get("poll_hz", 125))
     ok_action = str(raw.get("ok_action", "A")).strip()
@@ -320,7 +317,6 @@ def load_config(path: Path) -> BatConfig:
     auto_power_loft = bool(raw.get("auto_power_loft", True))
     power_loft_multiplier = float(raw.get("power_loft_multiplier", 2.0))
     suppress_game_inputs = bool(raw.get("suppress_game_inputs", True))
-    scroll_action = str(raw.get("scroll_action", "cycle_shot_mode")).strip().lower()
 
     if swing_threshold <= 0:
         raise ValueError("swing_threshold must be > 0.")
@@ -335,8 +331,6 @@ def load_config(path: Path) -> BatConfig:
     if ok_modifier not in SHOT_MODE_PARTS or ok_modifier == "NONE":
         valid_mods = ", ".join(m for m in SHOT_MODE_ORDER if m != "NONE")
         raise ValueError(f"Invalid ok_hold_modifier '{ok_modifier}'. Choose one of: {valid_mods}")
-    if scroll_action not in ("none", "cycle_shot_mode"):
-        raise ValueError("scroll_action must be 'none' or 'cycle_shot_mode'.")
 
     raw_unmapped = raw.get("unmapped_keys", list(DEFAULT_UNMAPPED_KEYS))
     if not isinstance(raw_unmapped, list):
@@ -380,7 +374,6 @@ def load_config(path: Path) -> BatConfig:
         auto_power_loft=auto_power_loft,
         power_loft_multiplier=power_loft_multiplier,
         suppress_game_inputs=suppress_game_inputs,
-        scroll_action=scroll_action,
         unmapped_keys=unmapped_keys,
         shot_mode_keys=shot_mode_keys,
         mouse_button_map=mouse_button_map,
@@ -871,12 +864,17 @@ class RawMouseMotionSource:
                                 gap = now_perf - self._last_abs_perf
                                 if (
                                     self._last_abs is not None
-                                    and gap <= ABS_GAP_RESET_SECONDS
                                     and now_perf >= self._ignore_abs_until
                                 ):
                                     dx = px - self._last_abs[0]
                                     dy = py - self._last_abs[1]
-                                    if dx != 0.0 or dy != 0.0:
+                                    jump_mag = math.hypot(dx, dy)
+                                    # Keep swings after holding still; only skip huge pointer wakeups
+                                    is_wakeup_teleport = (
+                                        gap > ABS_TELEPORT_GAP_SECONDS
+                                        and jump_mag > ABS_TELEPORT_MAX_PX
+                                    )
+                                    if not is_wakeup_teleport and (dx != 0.0 or dy != 0.0):
                                         self._samples.append((now_perf, dx, dy))
                                         emitted = True
                                 self._last_abs = (px, py)
@@ -952,23 +950,37 @@ class RawMouseMotionSource:
             self._ready.set()
 
 
-def compute_window_speed(
+def find_peak_window_burst(
     window: collections.deque[tuple[float, float, float]],
     now_perf: float,
     fallback_interval: float,
-) -> tuple[float, float, float]:
-    """Return `(sum_dx, sum_dy, speed_px_per_20ms)` over Timestamped samples."""
-    if not window:
-        return 0.0, 0.0, 0.0
-    sum_dx = sum(item[1] for item in window)
-    sum_dy = sum(item[2] for item in window)
-    span = max(0.015, now_perf - window[0][0]) if len(window) >= 2 else max(0.008, fallback_interval)
-    speed = math.hypot(sum_dx, sum_dy) * (0.02 / span)
-    return sum_dx, sum_dy, speed
+) -> tuple[int, float]:
+    """Return `(start_idx, peak_speed_px_per_20ms)` across contiguous suffixes.
+
+    Evaluating suffixes isolates true stroke onset from minor resting tremor.
+    """
+    n = len(window)
+    if n == 0:
+        return 0, 0.0
+    best_idx = 0
+    best_speed = 0.0
+    sum_dx = 0.0
+    sum_dy = 0.0
+    min_span = max(0.015, fallback_interval)
+    for idx in range(n - 1, -1, -1):
+        t_i, dx, dy = window[idx]
+        sum_dx += dx
+        sum_dy += dy
+        span = max(0.015, now_perf - t_i) if (n - idx) >= 2 else min_span
+        speed = math.hypot(sum_dx, sum_dy) * (0.02 / span)
+        if speed > best_speed:
+            best_speed = speed
+            best_idx = idx
+    return best_idx, best_speed
 
 
 def extract_surge_vector(
-    samples: collections.deque[tuple[float, float, float]],
+    samples: collections.deque[tuple[float, float, float]] | list[tuple[float, float, float]],
 ) -> tuple[float, float]:
     """Extract the dominant forward stroke direction, discarding pre-swing opposite drift."""
     if not samples:
@@ -1052,8 +1064,6 @@ class Cricket26BatController:
         self._suppress_vks = self._build_suppress_vks(config)
         self._suppressed_mouse_down: set[str] = set()
         self._suppressed_keys_down: set[int] = set()
-        self._wheel_accum = 0
-        self._wheel_last_perf = 0.0
         self._input_queue: queue.SimpleQueue[tuple] = queue.SimpleQueue()
 
         # Input/mode state protected by state_lock
@@ -1429,19 +1439,6 @@ class Cricket26BatController:
         if pressed:
             self._emit_log(f"[BUTTON] {target} (mouse:{btn_name})")
 
-    def _handle_mouse_scroll(self, dy: int) -> None:
-        if dy == 0 or self.config.scroll_action != "cycle_shot_mode":
-            return
-        step = -1 if dy > 0 else 1
-        with self.state_lock:
-            if not self.active:
-                return
-            idx = SHOT_MODE_ORDER.index(self.selected_shot_mode)
-            self.selected_shot_mode = SHOT_MODE_ORDER[(idx + step) % len(SHOT_MODE_ORDER)]
-            mode_label = SHOT_MODE_LABELS[self.selected_shot_mode]
-        self._emit_log(f"[SHOT MODE] {mode_label}")
-        self._notify_state()
-
     def _handle_key_name(self, key_name: str, pressed: bool) -> None:
         if key_name == "f8":
             if pressed:
@@ -1493,53 +1490,8 @@ class Cricket26BatController:
             if button_target:
                 self._set_source_target_held(source_id, button_target, False)
 
-    def _wheel_steps(self, raw_delta: int) -> int:
-        """Convert Win32 wheel delta to symmetric detent steps for standard & scaled wheels."""
-        if raw_delta == 0:
-            return 0
-        now_perf = time.perf_counter()
-        if abs(raw_delta) >= 120:
-            self._wheel_accum = 0
-            self._wheel_last_perf = now_perf
-            return int(raw_delta / 120)
-
-        if (
-            (now_perf - self._wheel_last_perf) > WHEEL_ACCUM_RESET_SECONDS
-            or (self._wheel_accum > 0 and raw_delta < 0)
-            or (self._wheel_accum < 0 and raw_delta > 0)
-        ):
-            self._wheel_accum = 0
-
-        self._wheel_last_perf = now_perf
-        self._wheel_accum += raw_delta
-        steps = 0
-        while self._wheel_accum >= WHEEL_DETENT_THRESHOLD:
-            steps += 1
-            self._wheel_accum -= WHEEL_DETENT_THRESHOLD
-        while self._wheel_accum <= -WHEEL_DETENT_THRESHOLD:
-            steps -= 1
-            self._wheel_accum += WHEEL_DETENT_THRESHOLD
-        return steps
-
     # Low-level hook filters + pynput callbacks (mutually exclusive per event)
     def _mouse_event_filter(self, msg: int, data) -> bool:
-        # Fast-path exit on mouse movement so WH_MOUSE_LL never adds cursor latency
-        if msg == _WM_MOUSEWHEEL:
-            if not (self.config.suppress_game_inputs and self.active_fast):
-                return True
-            if self.config.scroll_action != "cycle_shot_mode":
-                return True
-            if is_own_process_foreground() or is_point_on_own_or_shell(data.pt.x, data.pt.y):
-                return True
-            raw_delta = wintypes.SHORT(data.mouseData >> 16).value
-            steps = self._wheel_steps(raw_delta)
-            if steps != 0:
-                self._input_queue.put_nowait(("mouse_scroll", steps))
-            listener = self.mouse_listener
-            if listener is not None:
-                listener.suppress_event()
-            return True
-
         btn_map = {
             _WM_LBUTTONDOWN: ("left", True),
             _WM_LBUTTONUP: ("left", False),
@@ -1627,11 +1579,6 @@ class Cricket26BatController:
             return
         self._handle_mouse_click(btn_name, pressed)
 
-    def _on_scroll(self, x: int, y: int, _dx: int, dy: int) -> None:
-        if is_own_process_foreground() or is_point_on_own_or_shell(x, y):
-            return
-        self._handle_mouse_scroll(dy)
-
     def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         key_name = normalize_key(key)
         if not key_name:
@@ -1657,8 +1604,6 @@ class Cricket26BatController:
                 break
             if kind == "mouse_click":
                 self._handle_mouse_click(item[1], item[2])
-            elif kind == "mouse_scroll":
-                self._handle_mouse_scroll(item[1])
             elif kind == "key":
                 self._handle_key_name(item[1], item[2])
 
@@ -1773,7 +1718,7 @@ class Cricket26BatController:
         self._emit_log("-" * 68)
         self._emit_log("Controls (Left Stick footwork & " + unmapped.upper() + " UNMAPPED):")
         self._emit_log("  Swing Remote       -> Right Stick direction (hard swing = Auto-Loft LT)")
-        self._emit_log(f"  Shot Styles (1-5)  -> {shot_keys} (or Scroll Wheel)")
+        self._emit_log(f"  Shot Styles (1-5)  -> {shot_keys}")
         self._emit_log(f"  OK (Click / Enter) -> Xbox A (Run / Confirm) | Mouse: {mouse_keys}")
         self._emit_log("  Remote 6-0 / Arrows-> X, Y, L3, Start, Back, D-Pad")
         self._emit_log("  F8                 -> Pause / Resume | Ctrl+C -> Exit")
@@ -1790,7 +1735,7 @@ class Cricket26BatController:
         input_thread = threading.Thread(target=self._run_input_worker, daemon=True)
         input_thread.start()
 
-        mouse_kwargs: dict = {"on_click": self._on_click, "on_scroll": self._on_scroll}
+        mouse_kwargs: dict = {"on_click": self._on_click}
         kb_kwargs: dict = {"on_press": self._on_key_press, "on_release": self._on_key_release}
         if sys.platform == "win32":
             mouse_kwargs["win32_event_filter"] = self._mouse_event_filter
@@ -1877,15 +1822,13 @@ class Cricket26BatController:
                     if was_muted:
                         was_muted = False
                         window.clear()
-                        self.motion_source.reset(fallback_pos, ignore_abs_sec=0.04)
-                        continue
 
                     for sample in samples:
                         window.append(sample)
                     while window and (now_perf - window[0][0]) > SWING_WINDOW_SECONDS:
                         window.popleft()
 
-                    _, _, speed = compute_window_speed(window, now_perf, poll_interval)
+                    best_idx, speed = find_peak_window_burst(window, now_perf, poll_interval)
 
                     if integrating:
                         for _, sdx, sdy in samples:
@@ -1899,7 +1842,7 @@ class Cricket26BatController:
 
                         integrating = False
                         net_mag = math.hypot(int_dx, int_dy)
-                        if net_mag < 4.0:
+                        if net_mag < MIN_NET_SWING_MAG:
                             if pre_commit_mod != "NONE":
                                 pre_commit_mod = "NONE"
                                 self._clear_pre_commit_modifier()
@@ -1949,7 +1892,7 @@ class Cricket26BatController:
                             already_committed_sec=committed_elapsed,
                         )
                         last_shot_end = time.monotonic()
-                        self.motion_source.reset(self.mouse_ctrl.position, ignore_abs_sec=0.04)
+                        self.motion_source.reset(self.mouse_ctrl.position, ignore_abs_sec=0.0)
                         window.clear()
                         continue
 
@@ -1960,7 +1903,7 @@ class Cricket26BatController:
                     if (now_mono - last_shot_end) < FOLLOW_THROUGH_GUARD_SECONDS:
                         continue
 
-                    surge_dx, surge_dy = extract_surge_vector(window)
+                    surge_dx, surge_dy = extract_surge_vector(list(window)[best_idx:])
                     if math.hypot(surge_dx, surge_dy) <= 0.0:
                         continue
 
@@ -2077,7 +2020,7 @@ def measure_flicks(
                 while window and (now_perf - window[0][0]) > SWING_WINDOW_SECONDS:
                     window.popleft()
 
-                _, _, speed = compute_window_speed(window, now_perf, poll_interval)
+                _, speed = find_peak_window_burst(window, now_perf, poll_interval)
                 raw_speeds.append(speed)
 
                 if speed >= CALIBRATION_NOISE_FLOOR:

@@ -43,7 +43,7 @@ SHOT_TILES = (
     ("RT", "3", "Defensive", "Block / Leave (RT)"),
     ("LB", "4", "Unorthodox", "Scoop / Sweep (LB)"),
     ("RB", "5", "Precision", "Gap placement (RB)"),
-    ("LT+RB", "Wheel", "Chip", "Loft infield (LT+RB)"),
+    ("LT+RB", "Click", "Chip", "Loft infield (LT+RB)"),
 )
 
 FRIENDLY_OK_ACTION_OPTIONS = [
@@ -57,11 +57,6 @@ FRIENDLY_OK_MODS = [
     ("LB", "Unorthodox (LB)"),
     ("RB", "Precision (RB)"),
     ("LT+RB", "Chip Shot (LT+RB)"),
-]
-
-FRIENDLY_SCROLL_OPTIONS = [
-    ("cycle_shot_mode", "Cycle Shot Styles (Recommended)"),
-    ("none", "Disabled"),
 ]
 
 PRIMARY_BADGES = (
@@ -403,7 +398,7 @@ class Cricket26BatGUI:
         ).pack(side="left")
         tk.Label(
             shot_hdr,
-            text="Press 1–5 or roll the Magic Remote wheel to switch • Click to preview",
+            text="Press 1–5 on the remote or click any tile to switch shot style",
             bg=BG_CARD,
             fg=TEXT_MUTED,
             font=("Segoe UI", 9),
@@ -696,7 +691,6 @@ class Cricket26BatGUI:
         self.var_poll_hz = tk.StringVar()
         self.var_ok_action = tk.StringVar()
         self.var_ok_mod = tk.StringVar()
-        self.var_scroll = tk.StringVar()
         self.var_auto_loft = tk.BooleanVar(value=True)
         self.var_loft_mult = tk.StringVar()
         self.var_suppress = tk.BooleanVar(value=True)
@@ -720,8 +714,8 @@ class Cricket26BatGUI:
         preset_row = tk.Frame(card, bg=BG_CARD)
         preset_row.pack(fill="x", pady=(0, 14))
         for code, title in (
-            ("1080p", "1080p HD  (Threshold 75)"),
-            ("4k", "4K UHD  (Threshold 140)"),
+            ("1080p", f"1080p HD  (Threshold {int(cb.RESOLUTION_THRESHOLDS['1080p'])})"),
+            ("4k", f"4K UHD  (Threshold {int(cb.RESOLUTION_THRESHOLDS['4k'])})"),
             ("custom", "Custom Sensitivity"),
         ):
             pill = self._btn(
@@ -795,12 +789,12 @@ class Cricket26BatGUI:
             pady=5,
         ).pack(side="left")
 
-        # Behavior Dropdowns
+        # Behavior Dropdown
         beh_row = tk.Frame(card, bg=BG_CARD)
         beh_row.pack(fill="x", pady=(0, 12))
 
         col_ok_act = tk.Frame(beh_row, bg=BG_CARD)
-        col_ok_act.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        col_ok_act.pack(side="left", fill="x", expand=True)
         tk.Label(
             col_ok_act,
             text="OK Button Behavior (Left Click & Enter)",
@@ -814,27 +808,8 @@ class Cricket26BatGUI:
             values=[label for _, label in FRIENDLY_OK_ACTION_OPTIONS],
             state="readonly",
             style="Clean.TCombobox",
-            width=36,
+            width=40,
         ).pack(anchor="w")
-
-        col_scroll = tk.Frame(beh_row, bg=BG_CARD)
-        col_scroll.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            col_scroll,
-            text="Magic Remote Scroll Wheel",
-            bg=BG_CARD,
-            fg=TEXT_PRIMARY,
-            font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 4))
-        self.combo_scroll = ttk.Combobox(
-            col_scroll,
-            textvariable=self.var_scroll,
-            values=[label for _, label in FRIENDLY_SCROLL_OPTIONS],
-            state="readonly",
-            style="Clean.TCombobox",
-            width=30,
-        )
-        self.combo_scroll.pack(anchor="w")
 
         # MetaShot Smart Bat Options
         meta_row = tk.Frame(card, bg=BG_CARD)
@@ -986,12 +961,7 @@ class Cricket26BatGUI:
                 if cfg.auto_power_loft
                 else "Disabled (always uses selected style)",
             ),
-            (
-                "Scroll Wheel",
-                "Cycle all 6 shot styles (includes LT+RB Chip)"
-                if cfg.scroll_action == "cycle_shot_mode"
-                else "Disabled",
-            ),
+            ("Chip Tile (GUI)", "Chip shot (LT+RB) via Play tab tile"),
         ]
         for key, mode in cfg.shot_mode_keys.items():
             left_items.append((f"Remote '{key.upper()}'", cb.SHOT_MODE_LABELS[mode]))
@@ -1093,10 +1063,10 @@ class Cricket26BatGUI:
             return
         num = int(float(value))
         self.var_threshold.set(str(num))
-        if num == 75:
+        if num == int(cb.RESOLUTION_THRESHOLDS["1080p"]):
             self._highlight_preset_pills("1080p")
             self.var_preset.set("1080p")
-        elif num == 140:
+        elif num == int(cb.RESOLUTION_THRESHOLDS["4k"]):
             self._highlight_preset_pills("4k")
             self.var_preset.set("4k")
         else:
@@ -1145,12 +1115,6 @@ class Cricket26BatGUI:
                 FRIENDLY_OK_MODS[0][1],
             )
             self.var_ok_mod.set(ok_label)
-
-            scroll_label = next(
-                (lbl for code, lbl in FRIENDLY_SCROLL_OPTIONS if code == cfg.scroll_action),
-                FRIENDLY_SCROLL_OPTIONS[0][1],
-            )
-            self.var_scroll.set(scroll_label)
         finally:
             self.root.after_idle(lambda: setattr(self, "_syncing_form", False))
 
@@ -1162,11 +1126,6 @@ class Cricket26BatGUI:
 
         ok_raw = self.var_ok_mod.get().strip()
         ok_code = next((c for c, l in FRIENDLY_OK_MODS if l == ok_raw), ok_raw.upper())
-
-        scroll_raw = self.var_scroll.get().strip()
-        scroll_code = next(
-            (c for c, l in FRIENDLY_SCROLL_OPTIONS if l == scroll_raw), scroll_raw.lower()
-        )
 
         try:
             thresh_val = float(self.var_threshold.get().strip())
@@ -1189,7 +1148,6 @@ class Cricket26BatGUI:
                 "auto_power_loft": bool(self.var_auto_loft.get()),
                 "power_loft_multiplier": float(self.var_loft_mult.get().strip()),
                 "suppress_game_inputs": bool(self.var_suppress.get()),
-                "scroll_action": scroll_code,
             }
             new_cfg = cb.save_config_fields(self.config_path, updates)
         except Exception as exc:

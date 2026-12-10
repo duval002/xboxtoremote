@@ -1,7 +1,7 @@
 {
   "resolution_preset": "1080p",
-  "swing_threshold": 75,
-  "hold_time": 0.18,
+  "swing_threshold": 60,
+  "hold_time": 0.20,
   "cooldown": 0.35,
   "poll_hz": 125,
   "ok_action": "A",
@@ -9,7 +9,6 @@
   "auto_power_loft": true,
   "power_loft_multiplier": 2.0,
   "suppress_game_inputs": true,
-  "scroll_action": "cycle_shot_mode",
   "unmapped_keys": [
     "i",
     "j",

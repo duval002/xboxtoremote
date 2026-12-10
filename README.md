@@ -19,11 +19,10 @@ Download the latest standalone **`Cricket26Bat.exe`** from the **[Releases](http
 
 | Remote Input | Action in Cricket 26 |
 | --- | --- |
-| **Normal Swing (Air-Mouse)** | Grounded shot in swing direction (Right Stick, 0.18s hold, ~10 ms response) |
+| **Normal Swing (Air-Mouse)** | Grounded shot in swing direction (Right Stick, 0.20s hold, ~10 ms response) |
 | **Hard Power Swing** | **Auto-Loft (`LT`)** for sixes when speed >= 2x threshold |
 | **Remote `1` – `5`** | Select shot style: `1` Standard, `2` Lofted (`LT`), `3` Defensive (`RT`), `4` Unorthodox (`LB`), `5` Precision (`RB`) |
-| **Scroll Wheel Up / Down** | Cycle all 6 shot styles (includes `LT+RB` Chip) |
-| **OK (`Left Click` or `Enter`)** | **Xbox `A` — Run between wickets / Confirm** (double-tap ready; click-jitter muted so pressing OK never misfires a swing) |
+| **OK (`Left Click` or `Enter`)** | **Xbox `A` — Run between wickets / Confirm** (double-tap ready; scroll wheel unmapped so pressing OK never changes shot style) |
 | **Yellow Button / Right Click** | Xbox `B` (Cancel run / Back) |
 | **Middle Click** | Xbox `R3` |
 | **Remote `6` / `7` / `8` / `9` / `0`** | Xbox `X` (Queue) / `Y` (Dive) / `L3` (Leave) / `Start` / `Back` |
