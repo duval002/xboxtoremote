@@ -92,21 +92,12 @@ DPAD_BADGES = (
 
 def is_admin() -> bool:
     """Return True if running with Windows Administrator privileges."""
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
+    return cb.is_process_admin()
 
 
 def enable_dpi_awareness() -> None:
     """Enable sharp DPI scaling on Windows 1080p/4K screens."""
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+    cb.enable_dpi_awareness()
 
 
 def launch_elevated_self(config_path: Path) -> bool:
@@ -543,13 +534,23 @@ class Cricket26BatGUI:
 
         last_box = tk.Frame(act_card, bg=BG_INPUT, padx=12, pady=8)
         last_box.pack(fill="x", pady=(0, 10))
+        last_hdr = tk.Frame(last_box, bg=BG_INPUT)
+        last_hdr.pack(fill="x")
         tk.Label(
-            last_box,
+            last_hdr,
             text="LAST SHOT",
             bg=BG_INPUT,
             fg="#60a5fa",
             font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w")
+        ).pack(side="left")
+        self.lbl_input_mode = tk.Label(
+            last_hdr,
+            text="Gyro: Idle",
+            bg=BG_INPUT,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 8),
+        )
+        self.lbl_input_mode.pack(side="right")
         self.lbl_last_shot = tk.Label(
             last_box,
             text="Waiting for your first flick...",
@@ -1064,6 +1065,18 @@ class Cricket26BatGUI:
             font=("Segoe UI", 8, "bold"),
         ).pack(anchor="w")
 
+        tip = tk.Frame(self.guide_right, bg="#172554", padx=10, pady=7)
+        tip.pack(fill="x", pady=(6, 0))
+        tk.Label(
+            tip,
+            text="Moonlight Tip: Disable 'Optimize mouse for remote desktop / Absolute mouse' in Moonlight TV settings for unlimited 360-degree gyro motion with zero screen-edge stops.",
+            bg="#172554",
+            fg="#bfdbfe",
+            font=("Segoe UI", 8),
+            wraplength=390,
+            justify="left",
+        ).pack(anchor="w")
+
     def _choose_preset(self, preset: str) -> None:
         self.var_preset.set(preset)
         self._highlight_preset_pills(preset)
@@ -1156,9 +1169,18 @@ class Cricket26BatGUI:
         )
 
         try:
+            thresh_val = float(self.var_threshold.get().strip())
+            preset_val = self.var_preset.get().strip().lower()
+            if thresh_val == cb.RESOLUTION_THRESHOLDS["1080p"]:
+                preset_val = "1080p"
+            elif thresh_val == cb.RESOLUTION_THRESHOLDS["4k"]:
+                preset_val = "4k"
+            else:
+                preset_val = "custom"
+
             updates = {
-                "resolution_preset": self.var_preset.get().strip().lower(),
-                "swing_threshold": float(self.var_threshold.get().strip()),
+                "resolution_preset": preset_val,
+                "swing_threshold": thresh_val,
                 "hold_time": float(self.var_hold_time.get().strip()),
                 "cooldown": float(self.var_cooldown.get().strip()),
                 "poll_hz": float(self.var_poll_hz.get().strip()),
@@ -1251,6 +1273,20 @@ class Cricket26BatGUI:
                 self._set_status_pill("Paused (F8)", "#78350f", "#fbbf24")
                 self.btn_pause.configure(text="Resume (F8)", state="normal")
 
+        mode_names = {
+            "relative": ("Gyro: Raw Relative", "#4ade80"),
+            "absolute": ("Gyro: Absolute Pointer", "#fbbf24"),
+            "fallback": ("Gyro: Cursor Fallback", TEXT_MUTED),
+        }
+        mode_text, mode_color = mode_names.get(
+            snap.get("input_mode", "fallback"), ("Gyro: Idle", TEXT_MUTED)
+        )
+        if self.controller is None:
+            self.lbl_input_mode.configure(text="Gyro: Stopped", fg=TEXT_MUTED)
+        else:
+            self.lbl_input_mode.configure(text=mode_text, fg=mode_color)
+
+        self._pending_shot_mode = snap["selected_shot_mode"]
         self._highlight_shot_mode(snap["selected_shot_mode"])
         if snap["last_shot_summary"] != "None yet":
             self.lbl_last_shot.configure(text=snap["last_shot_summary"])
@@ -1596,13 +1632,14 @@ class Cricket26BatGUI:
     def _drain_queue(self) -> None:
         if self._closing:
             return
+        latest_state = None
         try:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "log":
                     self._append_log(str(payload))
                 elif kind == "state":
-                    self._apply_snapshot(payload)  # type: ignore[arg-type]
+                    latest_state = payload
                 elif kind == "cal_progress":
                     self.cal_progress_var.set(float(payload))  # type: ignore[arg-type]
                 elif kind == "cal_done":
@@ -1612,8 +1649,10 @@ class Cricket26BatGUI:
                         self._cleanup_controller_refs()
         except queue.Empty:
             pass
+        if latest_state is not None:
+            self._apply_snapshot(latest_state)  # type: ignore[arg-type]
         if not self._closing:
-            self.root.after(50, self._drain_queue)
+            self.root.after(40, self._drain_queue)
 
     def _on_close(self) -> None:
         self._closing = True

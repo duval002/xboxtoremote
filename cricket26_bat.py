@@ -100,13 +100,19 @@ DEFAULT_KEY_BUTTON_MAP = {
 }
 
 # Timing & MetaShot swing integration constants
-PRE_SWING_COMMIT_DELAY = 0.015       # 15 ms for shot modifier before stick push
-SWING_WINDOW_SECONDS = 0.030         # 30 ms sliding velocity window
-SWING_INTEGRATION_SECONDS = 0.030    # 30 ms integration window to find clean stroke vector
-OK_JITTER_MUTE_SECONDS = 0.090       # Suppress gyro spike when physically pressing OK
+PRE_SWING_COMMIT_DELAY = 0.010       # 10 ms lead only when modifier was not pre-committed
+SWING_WINDOW_SECONDS = 0.020         # 20 ms rolling burst window (matches / 0.02 speed scale)
+SWING_CONFIRM_SECONDS = 0.010        # 10 ms forward-aligned confirm (cuts lag & stops rebound)
+ABS_GAP_RESET_SECONDS = 0.120        # Re-anchor absolute pointer after pause so wake never jumps
+FOLLOW_THROUGH_GUARD_SECONDS = 0.140 # Settling time after stick returns to neutral
+ABORTABLE_SHOT_MIN_HOLD = 0.060      # Allow Run (A) / Cancel (B) to clear hold after 60 ms
+OK_JITTER_MUTE_SECONDS = 0.140       # Suppress gyro click-shake during + 140 ms after OK tap
 QUICK_TAP_MAX_SECONDS = 0.45         # Legacy tap-A max hold when ok_action == tap_A_hold_loft
-MIN_BUTTON_HOLD_DEFAULT = 0.12       # Minimum pulse width so remote taps register reliably
-MIN_BUTTON_HOLD_OVERRIDES = {"A": 0.14}
+MIN_BUTTON_HOLD_DEFAULT = 0.065      # 4 frames @ 60Hz so button taps register yet allow double-taps
+MIN_BUTTON_HOLD_OVERRIDES = {"A": 0.075}
+DOUBLE_TAP_RELEASE_GAP = 0.018       # Clean gap when re-tapping before a delayed release finishes
+WHEEL_DETENT_THRESHOLD = 60          # Symmetric step threshold for standard & scaled remote wheels
+WHEEL_ACCUM_RESET_SECONDS = 0.250
 
 CALIBRATION_DURATION_SECONDS = 10.0
 CALIBRATION_NOISE_FLOOR = 15.0
@@ -199,9 +205,9 @@ def build_default_config_dict() -> dict:
     return {
         "resolution_preset": "1080p",
         "swing_threshold": 75,
-        "hold_time": 0.28,
-        "cooldown": 0.55,
-        "poll_hz": 100,
+        "hold_time": 0.18,
+        "cooldown": 0.35,
+        "poll_hz": 125,
         "ok_action": "A",
         "ok_hold_modifier": "LT",
         "auto_power_loft": True,
@@ -299,9 +305,9 @@ def load_config(path: Path) -> BatConfig:
     else:
         swing_threshold = float(raw_threshold)
 
-    hold_time = float(raw.get("hold_time", 0.28))
-    cooldown = float(raw.get("cooldown", 0.55))
-    poll_hz = float(raw.get("poll_hz", 100))
+    hold_time = float(raw.get("hold_time", 0.18))
+    cooldown = float(raw.get("cooldown", 0.35))
+    poll_hz = float(raw.get("poll_hz", 125))
     ok_action = str(raw.get("ok_action", "A")).strip()
     if ok_action.lower() == "tap_a_hold_loft":
         ok_action = "tap_A_hold_loft"
@@ -461,15 +467,186 @@ class _RAWINPUTDEVICE(ctypes.Structure):
     ]
 
 
+def enable_dpi_awareness() -> None:
+    """Enable DPI awareness so CLI and GUI compute identical screen-space motion."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+class _HighResTimer:
+    """Temporarily request 1 ms Windows scheduler resolution for low-latency timing."""
+
+    def __init__(self, period_ms: int = 1) -> None:
+        self._period_ms = period_ms
+        self._active = False
+
+    def __enter__(self) -> "_HighResTimer":
+        if sys.platform == "win32":
+            try:
+                winmm = ctypes.windll.winmm
+                winmm.timeBeginPeriod.argtypes = (wintypes.UINT,)
+                winmm.timeBeginPeriod.restype = wintypes.UINT
+                if winmm.timeBeginPeriod(self._period_ms) == 0:
+                    self._active = True
+            except Exception:
+                pass
+        return self
+
+    def __exit__(self, *_args) -> None:
+        if self._active and sys.platform == "win32":
+            try:
+                winmm = ctypes.windll.winmm
+                winmm.timeEndPeriod.argtypes = (wintypes.UINT,)
+                winmm.timeEndPeriod.restype = wintypes.UINT
+                winmm.timeEndPeriod(self._period_ms)
+            except Exception:
+                pass
+            self._active = False
+
+
+def _configure_win32_window_apis():
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if not getattr(user32, "_c26_configured", False):
+        user32.GetForegroundWindow.argtypes = ()
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.WindowFromPoint.argtypes = (wintypes.POINT,)
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32._c26_configured = True
+    return user32, kernel32
+
+
+def is_own_process_foreground() -> bool:
+    """Return True if the active Windows foreground window belongs to this process."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32, _ = _configure_win32_window_apis()
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value == os.getpid()
+    except Exception:
+        return False
+
+
+def is_point_on_own_or_shell(pt_x: int, pt_y: int) -> bool:
+    """Return True if screen coordinates hit this app's GUI or the Windows shell taskbar."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32, _ = _configure_win32_window_apis()
+        hwnd = user32.WindowFromPoint(wintypes.POINT(int(pt_x), int(pt_y)))
+        if not hwnd:
+            return False
+        root = user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT = 2
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return True
+        cls_buf = ctypes.create_unicode_buffer(64)
+        if user32.GetClassNameW(root, cls_buf, 64) > 0:
+            if cls_buf.value in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow"):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def is_process_admin() -> bool:
+    """Return True if the current process runs with Administrator privileges."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def is_foreground_process_elevated() -> bool:
+    """Return True if the foreground window's process is running elevated (Admin)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32, _ = _configure_win32_window_apis()
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value or pid.value == os.getpid():
+            return False
+
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        advapi32.OpenProcessToken.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        )
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+        proc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not proc:
+            return True  # Access denied from non-admin strongly indicates elevated target
+        token = wintypes.HANDLE()
+        try:
+            if not advapi32.OpenProcessToken(proc, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+                return False
+            elevation = wintypes.DWORD(0)
+            ret_len = wintypes.DWORD(0)
+            if advapi32.GetTokenInformation(
+                token, 20, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(ret_len)
+            ):
+                return bool(elevation.value)
+            return False
+        finally:
+            if token.value:
+                kernel32.CloseHandle(token)
+            kernel32.CloseHandle(proc)
+    except Exception:
+        return False
+
+
 class RawMouseMotionSource:
-    """Reads edge-free Windows Raw Input mouse/gyro deltas with cursor-position fallback."""
+    """Reads event-driven Windows Raw Input mouse/gyro deltas with cursor fallback."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._accum_dx = 0.0
-        self._accum_dy = 0.0
-        self._saw_raw = False
+        self._samples: collections.deque[tuple[float, float, float]] = collections.deque(maxlen=512)
+        self._motion_event = threading.Event()
+        self._last_raw_perf = 0.0
         self._last_abs: Tuple[float, float] | None = None
+        self._last_abs_perf = 0.0
+        self._ignore_abs_until = 0.0
+        self._last_mode = "fallback"
         self._fallback_prev: Tuple[float, float] | None = None
         self._thread: threading.Thread | None = None
         self._hwnd: wintypes.HWND | None = None
@@ -488,6 +665,7 @@ class RawMouseMotionSource:
 
     def stop(self) -> None:
         """Close the Raw Input message window cleanly."""
+        self._motion_event.set()
         if not self._started:
             return
         self._started = False
@@ -502,36 +680,67 @@ class RawMouseMotionSource:
         self._hwnd = None
         self._thread = None
 
-    def reset(self, fallback_pos: Tuple[float, float] | None) -> None:
-        """Discard buffered motion (used after swings and unpausing)."""
+    def wake(self) -> None:
+        """Wake any thread waiting in wait_motion."""
+        self._motion_event.set()
+
+    def wait_motion(self, timeout: float) -> bool:
+        """Sleep up to `timeout` seconds, returning early as soon as Raw Input arrives."""
+        triggered = self._motion_event.wait(timeout=max(0.0, timeout))
+        if triggered:
+            self._motion_event.clear()
+        return triggered
+
+    def get_input_mode(self) -> str:
+        """Return latest detected motion mode ('relative', 'absolute', or 'fallback')."""
         with self._lock:
-            self._accum_dx = 0.0
-            self._accum_dy = 0.0
+            return self._last_mode
+
+    def reset(self, fallback_pos: Tuple[float, float] | None, ignore_abs_sec: float = 0.04) -> None:
+        """Discard buffered motion (used after swings, OK clicks, and unpausing)."""
+        now_perf = time.perf_counter()
+        with self._lock:
+            self._samples.clear()
             self._last_abs = None
+            self._last_abs_perf = 0.0
+            self._ignore_abs_until = now_perf + max(0.0, ignore_abs_sec)
             self._fallback_prev = fallback_pos
+        self._motion_event.clear()
 
-    def drain_delta(self, fallback_pos: Tuple[float, float] | None) -> Tuple[float, float]:
-        """Return accumulated (dx, dy) since last read, using Raw Input or cursor fallback."""
+    def drain_samples(
+        self, fallback_pos: Tuple[float, float] | None, now_perf: float | None = None
+    ) -> list[tuple[float, float, float]]:
+        """Return timestamped `(t_perf, dx, dy)` samples since last drain."""
+        now = time.perf_counter() if now_perf is None else now_perf
         with self._lock:
-            if self._saw_raw:
-                dx, dy = self._accum_dx, self._accum_dy
-                self._accum_dx = 0.0
-                self._accum_dy = 0.0
+            has_recent_raw = (now - self._last_raw_perf) <= 0.12
+            if self._samples or has_recent_raw:
+                drained = list(self._samples)
+                self._samples.clear()
                 self._fallback_prev = fallback_pos
-                return dx, dy
+                return drained
 
+            self._last_mode = "fallback"
             if fallback_pos is None:
                 self._fallback_prev = None
-                return 0.0, 0.0
-
+                return []
             if self._fallback_prev is None:
                 self._fallback_prev = fallback_pos
-                return 0.0, 0.0
+                return []
 
             dx = fallback_pos[0] - self._fallback_prev[0]
             dy = fallback_pos[1] - self._fallback_prev[1]
             self._fallback_prev = fallback_pos
-            return dx, dy
+            if dx == 0.0 and dy == 0.0:
+                return []
+            return [(now, dx, dy)]
+
+    def drain_delta(self, fallback_pos: Tuple[float, float] | None) -> Tuple[float, float]:
+        """Sum available deltas into `(dx, dy)` for legacy callers."""
+        samples = self.drain_samples(fallback_pos)
+        if not samples:
+            return 0.0, 0.0
+        return sum(s[1] for s in samples), sum(s[2] for s in samples)
 
     def _run_loop(self) -> None:
         try:
@@ -636,31 +845,58 @@ class RawMouseMotionSource:
                         ctypes.byref(size_var),
                         hdr_size,
                     )
-                    if read_bytes != 0xFFFFFFFF and raw_buf.header.dwType == _RIM_TYPEMOUSE:
+                    if (
+                        read_bytes != 0xFFFFFFFF
+                        and read_bytes >= hdr_size
+                        and raw_buf.header.dwType == _RIM_TYPEMOUSE
+                    ):
+                        now_perf = time.perf_counter()
                         flags = raw_buf.mouse.usFlags
                         if flags & _MOUSE_MOVE_ABSOLUTE:
                             if flags & _MOUSE_VIRTUAL_DESKTOP:
+                                ox = user32.GetSystemMetrics(76)
+                                oy = user32.GetSystemMetrics(77)
                                 w = max(1, user32.GetSystemMetrics(78))
                                 h = max(1, user32.GetSystemMetrics(79))
                             else:
+                                ox, oy = 0, 0
                                 w = max(1, user32.GetSystemMetrics(0))
                                 h = max(1, user32.GetSystemMetrics(1))
-                            px = (raw_buf.mouse.lLastX / 65535.0) * w
-                            py = (raw_buf.mouse.lLastY / 65535.0) * h
+                            px = ox + (raw_buf.mouse.lLastX / 65535.0) * w
+                            py = oy + (raw_buf.mouse.lLastY / 65535.0) * h
+                            emitted = False
                             with self._lock:
-                                self._saw_raw = True
-                                if self._last_abs is not None:
-                                    self._accum_dx += px - self._last_abs[0]
-                                    self._accum_dy += py - self._last_abs[1]
+                                self._last_raw_perf = now_perf
+                                self._last_mode = "absolute"
+                                gap = now_perf - self._last_abs_perf
+                                if (
+                                    self._last_abs is not None
+                                    and gap <= ABS_GAP_RESET_SECONDS
+                                    and now_perf >= self._ignore_abs_until
+                                ):
+                                    dx = px - self._last_abs[0]
+                                    dy = py - self._last_abs[1]
+                                    if dx != 0.0 or dy != 0.0:
+                                        self._samples.append((now_perf, dx, dy))
+                                        emitted = True
                                 self._last_abs = (px, py)
+                                self._last_abs_perf = now_perf
+                            if emitted:
+                                self._motion_event.set()
                         else:
                             dx = float(raw_buf.mouse.lLastX)
                             dy = float(raw_buf.mouse.lLastY)
+                            emitted = False
                             with self._lock:
-                                self._saw_raw = True
+                                self._last_raw_perf = now_perf
+                                self._last_mode = "relative"
                                 self._last_abs = None
-                                self._accum_dx += dx
-                                self._accum_dy += dy
+                                self._last_abs_perf = 0.0
+                                if dx != 0.0 or dy != 0.0:
+                                    self._samples.append((now_perf, dx, dy))
+                                    emitted = True
+                            if emitted:
+                                self._motion_event.set()
                     return 0
                 if msg == _WM_CLOSE:
                     user32.DestroyWindow(hwnd)
@@ -716,20 +952,59 @@ class RawMouseMotionSource:
             self._ready.set()
 
 
-def is_own_process_foreground() -> bool:
-    """Return True if the active Windows foreground window belongs to this process."""
-    if sys.platform != "win32":
-        return False
-    try:
-        user32 = ctypes.windll.user32
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return False
-        pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        return pid.value == os.getpid()
-    except Exception:
-        return False
+def compute_window_speed(
+    window: collections.deque[tuple[float, float, float]],
+    now_perf: float,
+    fallback_interval: float,
+) -> tuple[float, float, float]:
+    """Return `(sum_dx, sum_dy, speed_px_per_20ms)` over Timestamped samples."""
+    if not window:
+        return 0.0, 0.0, 0.0
+    sum_dx = sum(item[1] for item in window)
+    sum_dy = sum(item[2] for item in window)
+    span = max(0.015, now_perf - window[0][0]) if len(window) >= 2 else max(0.008, fallback_interval)
+    speed = math.hypot(sum_dx, sum_dy) * (0.02 / span)
+    return sum_dx, sum_dy, speed
+
+
+def extract_surge_vector(
+    samples: collections.deque[tuple[float, float, float]],
+) -> tuple[float, float]:
+    """Extract the dominant forward stroke direction, discarding pre-swing opposite drift."""
+    if not samples:
+        return 0.0, 0.0
+    mags = [math.hypot(dx, dy) for _, dx, dy in samples]
+    max_mag = max(mags)
+    if max_mag <= 0.0:
+        return 0.0, 0.0
+
+    cutoff = max_mag * 0.35
+    ref_dx = sum(item[1] for item, m in zip(samples, mags) if m >= cutoff)
+    ref_dy = sum(item[2] for item, m in zip(samples, mags) if m >= cutoff)
+    if ref_dx == 0.0 and ref_dy == 0.0:
+        ref_dx = sum(item[1] for item in samples)
+        ref_dy = sum(item[2] for item in samples)
+
+    vec_dx = 0.0
+    vec_dy = 0.0
+    for _, dx, dy in samples:
+        if (dx * ref_dx + dy * ref_dy) > 0.0:
+            vec_dx += dx
+            vec_dy += dy
+    if vec_dx == 0.0 and vec_dy == 0.0:
+        return ref_dx, ref_dy
+    return vec_dx, vec_dy
+
+
+def _resolve_vk_key_name(vk: int, scan_code: int = 0) -> str | None:
+    """Resolve a Win32 virtual key code (including VK_PACKET Unicode) to config key name."""
+    if vk == 0xE7 and scan_code:  # VK_PACKET
+        try:
+            ch = chr(scan_code).lower()
+            return ch if ch in _NAME_TO_VKS else None
+        except ValueError:
+            return None
+    return _VK_TO_NAME.get(vk)
 
 
 class Cricket26BatController:
@@ -771,10 +1046,14 @@ class Cricket26BatController:
         self.state_lock = threading.Lock()
         self.gamepad_lock = threading.Lock()
 
-        # Fast lock-free mirror for low-level Win32 hook filters
+        # Fast lock-free mirrors for low-level Win32 hook filters
         self.active = True
         self.active_fast = True
         self._suppress_vks = self._build_suppress_vks(config)
+        self._suppressed_mouse_down: set[str] = set()
+        self._suppressed_keys_down: set[int] = set()
+        self._wheel_accum = 0
+        self._wheel_last_perf = 0.0
         self._input_queue: queue.SimpleQueue[tuple] = queue.SimpleQueue()
 
         # Input/mode state protected by state_lock
@@ -785,18 +1064,23 @@ class Cricket26BatController:
         self.f8_down = False
         self.pressed_keys: set[str] = set()
         self.reset_pos_requested = False
+        self._ok_mute_count = 0
         self._ignore_swing_until = 0.0
 
         # Virtual controller state protected by gamepad_lock
         self.held_buttons: set[str] = set()
         self.held_triggers: set[str] = set()
         self.tap_counts: dict[str, int] = {}
+        self._target_sources: dict[str, set[str]] = {}
         self._target_press_times: dict[str, float] = {}
         self._target_tokens: dict[str, int] = {}
+        self._pending_release_targets: set[str] = set()
         self.shot_active = False
+        self.shot_started_at = 0.0
         self.shot_stick: Tuple[float, float] = (0.0, 0.0)
         self.shot_modifier = "NONE"
         self.last_shot_summary = "None yet"
+        self._shot_abort_event = threading.Event()
 
         self.mouse_listener: mouse.Listener | None = None
         self.keyboard_listener: keyboard.Listener | None = None
@@ -822,6 +1106,7 @@ class Cricket26BatController:
         with self.state_lock:
             active = self.active
             selected_shot_mode = self.selected_shot_mode
+        input_mode = self.motion_source.get_input_mode()
         with self.gamepad_lock:
             pressed = set(self.held_buttons) | {
                 name for name, count in self.tap_counts.items() if count > 0
@@ -841,6 +1126,7 @@ class Cricket26BatController:
                 "shot_stick": self.shot_stick,
                 "shot_modifier": self.shot_modifier,
                 "last_shot_summary": self.last_shot_summary,
+                "input_mode": input_mode,
             }
 
     def _notify_state(self) -> None:
@@ -853,6 +1139,7 @@ class Cricket26BatController:
             self.config = new_config
             self._suppress_vks = self._build_suppress_vks(new_config)
             self.reset_pos_requested = True
+        self.motion_source.wake()
         self._emit_log(
             f"[CONFIG] Updated: threshold={new_config.swing_threshold:.1f}, "
             f"hold={new_config.hold_time:.2f}s, cooldown={new_config.cooldown:.2f}s, "
@@ -879,13 +1166,16 @@ class Cricket26BatController:
             self.left_button_down = False
             self.swing_during_hold = False
             self.pressed_keys.clear()
+            self._ok_mute_count = 0
             if active:
                 self.reset_pos_requested = True
             mode_label = SHOT_MODE_LABELS[self.selected_shot_mode]
 
         if active:
+            self.motion_source.wake()
             self._emit_log(f"[STATUS] ACTIVE | Shot mode: {mode_label}")
         else:
+            self._shot_abort_event.set()
             self._clear_all_inputs()
             self._emit_log("[STATUS] PAUSED (menus safe - press F8 to resume)")
         self._notify_state()
@@ -928,60 +1218,121 @@ class Cricket26BatController:
 
         self.gamepad.update()
 
+    def _set_raw_target_locked(self, target: str, active: bool) -> None:
+        if target in TRIGGER_XBOX_TARGETS:
+            if active:
+                self.held_triggers.add(target)
+            else:
+                self.held_triggers.discard(target)
+        else:
+            if active:
+                self.held_buttons.add(target)
+            else:
+                self.held_buttons.discard(target)
+
+    def _is_raw_target_held_locked(self, target: str) -> bool:
+        if target in TRIGGER_XBOX_TARGETS:
+            return target in self.held_triggers
+        return target in self.held_buttons
+
     def _delayed_release(self, target: str, token: int) -> None:
         """Release a button once its minimum pulse floor has elapsed."""
         changed = False
         with self.gamepad_lock:
-            if self._target_tokens.get(target) == token:
-                if target in TRIGGER_XBOX_TARGETS:
-                    self.held_triggers.discard(target)
-                else:
-                    self.held_buttons.discard(target)
+            if self._target_tokens.get(target) == token and not self._target_sources.get(target):
+                self._pending_release_targets.discard(target)
+                self._set_raw_target_locked(target, False)
                 self._sync_gamepad_locked()
                 changed = True
         if changed:
             self._notify_state()
 
-    def _set_target_held(self, target: str, pressed: bool) -> None:
-        """Hold or release an Xbox button/trigger with a minimum pulse floor for quick taps."""
-        schedule_delay: float | None = None
-        token = 0
+    def _delayed_repress(self, target: str, token: int) -> None:
+        """Complete a clean release-gap -> re-press for rapid double-taps."""
+        changed = False
         with self.gamepad_lock:
-            if pressed:
+            if self._target_tokens.get(target) == token and self._target_sources.get(target):
                 self._target_press_times[target] = time.monotonic()
+                self._set_raw_target_locked(target, True)
+                self._sync_gamepad_locked()
+                changed = True
+        if changed:
+            self._notify_state()
+
+    def _set_source_target_held(self, source_id: str, target: str, pressed: bool) -> None:
+        """Reference-counted press/release with pulse floor and crisp double-tap gaps."""
+        release_delay: float | None = None
+        repress_gap = False
+        token = 0
+
+        with self.gamepad_lock:
+            sources = self._target_sources.setdefault(target, set())
+            if pressed:
+                # Let Run (A) or Cancel (B) break out of lingering shot hold cleanly
+                if (
+                    target in ("A", "B")
+                    and self.shot_active
+                    and (time.monotonic() - self.shot_started_at) >= ABORTABLE_SHOT_MIN_HOLD
+                ):
+                    self.shot_active = False
+                    self.shot_stick = (0.0, 0.0)
+                    self.shot_modifier = "NONE"
+                    self._shot_abort_event.set()
+
+                was_empty = not sources
+                sources.add(source_id)
                 token = self._target_tokens.get(target, 0) + 1
                 self._target_tokens[target] = token
-                if target in TRIGGER_XBOX_TARGETS:
-                    self.held_triggers.add(target)
-                else:
-                    self.held_buttons.add(target)
-                self._sync_gamepad_locked()
+
+                if was_empty and target in self._pending_release_targets:
+                    # User re-tapped before previous pulse finished: send clean release gap first
+                    self._pending_release_targets.discard(target)
+                    self._set_raw_target_locked(target, False)
+                    self._sync_gamepad_locked()
+                    repress_gap = True
+                elif not self._is_raw_target_held_locked(target):
+                    self._pending_release_targets.discard(target)
+                    self._target_press_times[target] = time.monotonic()
+                    self._set_raw_target_locked(target, True)
+                    self._sync_gamepad_locked()
             else:
+                sources.discard(source_id)
+                if sources:
+                    return
+                if not self._is_raw_target_held_locked(target):
+                    self._pending_release_targets.discard(target)
+                    return
+
                 min_hold = MIN_BUTTON_HOLD_OVERRIDES.get(target, MIN_BUTTON_HOLD_DEFAULT)
                 pressed_at = self._target_press_times.get(target, 0.0)
                 elapsed = time.monotonic() - pressed_at
                 token = self._target_tokens.get(target, 0)
-                if elapsed < min_hold and (
-                    target in self.held_buttons or target in self.held_triggers
-                ):
-                    schedule_delay = min_hold - elapsed
+                if elapsed < min_hold:
+                    self._pending_release_targets.add(target)
+                    release_delay = min_hold - elapsed
                 else:
-                    if target in TRIGGER_XBOX_TARGETS:
-                        self.held_triggers.discard(target)
-                    else:
-                        self.held_buttons.discard(target)
+                    self._pending_release_targets.discard(target)
+                    self._set_raw_target_locked(target, False)
                     self._sync_gamepad_locked()
 
-        if schedule_delay is not None:
-            threading.Timer(schedule_delay, self._delayed_release, args=(target, token)).start()
+        if repress_gap:
+            threading.Timer(DOUBLE_TAP_RELEASE_GAP, self._delayed_repress, args=(target, token)).start()
+        elif release_delay is not None:
+            threading.Timer(release_delay, self._delayed_release, args=(target, token)).start()
         else:
             self._notify_state()
+
+    def _set_target_held(self, target: str, pressed: bool) -> None:
+        """Backward-compatible wrapper for direct single-source callers."""
+        self._set_source_target_held(f"direct:{target}", target, pressed)
 
     def _clear_all_inputs(self) -> None:
         """Release all virtual buttons, triggers, and shot state immediately."""
         with self.gamepad_lock:
             for key in list(self._target_tokens):
                 self._target_tokens[key] += 1
+            self._target_sources.clear()
+            self._pending_release_targets.clear()
             self.held_buttons.clear()
             self.held_triggers.clear()
             self.tap_counts.clear()
@@ -1009,23 +1360,29 @@ class Cricket26BatController:
             self._sync_gamepad_locked()
         self._notify_state()
 
+    def _set_ok_mute(self, held: bool) -> None:
+        """Mute gyro click-shake while OK is pressed and for OK_JITTER_MUTE_SECONDS after release."""
+        with self.state_lock:
+            if held:
+                self._ok_mute_count += 1
+                self._ignore_swing_until = time.monotonic() + OK_JITTER_MUTE_SECONDS
+            else:
+                self._ok_mute_count = max(0, self._ok_mute_count - 1)
+                self._ignore_swing_until = time.monotonic() + OK_JITTER_MUTE_SECONDS
+
     def _handle_mouse_click(self, btn_name: str, pressed: bool) -> None:
         """Process a normalized mouse click event from hook filter or callback."""
+        source_id = f"mouse:{btn_name}"
         if btn_name == "left":
             with self.state_lock:
                 ok_action = self.config.ok_action
                 is_active = self.active
-                if pressed and is_active:
-                    # Mute gyro click-shake so pressing OK to run never misfires a bat swing
-                    self._ignore_swing_until = time.monotonic() + OK_JITTER_MUTE_SECONDS
 
             if ok_action == "A":
                 if pressed and not is_active:
                     return
-                if not pressed:
-                    with self.state_lock:
-                        self._ignore_swing_until = time.monotonic() + (OK_JITTER_MUTE_SECONDS * 0.5)
-                self._set_target_held("A", pressed)
+                self._set_ok_mute(pressed)
+                self._set_source_target_held(source_id, "A", pressed)
                 if pressed:
                     self._emit_log("[BUTTON] A (OK / Run)")
                 return
@@ -1036,12 +1393,14 @@ class Cricket26BatController:
                 if pressed:
                     if not self.active:
                         return
+                    self._ignore_swing_until = time.monotonic() + 0.045
                     self.left_button_down = True
                     self.left_press_time = time.monotonic()
                     self.swing_during_hold = False
                 else:
                     was_down = self.left_button_down
                     self.left_button_down = False
+                    self._ignore_swing_until = time.monotonic() + 0.060
                     held_for = time.monotonic() - self.left_press_time
                     if (
                         was_down
@@ -1066,7 +1425,7 @@ class Cricket26BatController:
             is_active = self.active
         if pressed and not is_active:
             return
-        self._set_target_held(target, pressed)
+        self._set_source_target_held(source_id, target, pressed)
         if pressed:
             self._emit_log(f"[BUTTON] {target} (mouse:{btn_name})")
 
@@ -1099,6 +1458,7 @@ class Cricket26BatController:
         if key_name in self.config.unmapped_keys:
             return
 
+        source_id = f"key:{key_name}"
         if pressed:
             shot_mode = self.config.shot_mode_keys.get(key_name)
             button_target = self.config.key_button_map.get(key_name)
@@ -1111,14 +1471,15 @@ class Cricket26BatController:
                 self.pressed_keys.add(key_name)
                 if shot_mode:
                     self.selected_shot_mode = shot_mode
-                if button_target == "A":
-                    self._ignore_swing_until = time.monotonic() + OK_JITTER_MUTE_SECONDS
+
+            if button_target == "A":
+                self._set_ok_mute(True)
 
             if shot_mode:
                 self._emit_log(f"[SHOT MODE] {SHOT_MODE_LABELS[shot_mode]} (key:{key_name})")
                 self._notify_state()
             elif button_target:
-                self._set_target_held(button_target, True)
+                self._set_source_target_held(source_id, button_target, True)
                 self._emit_log(f"[BUTTON] {button_target} (key:{key_name})")
         else:
             with self.state_lock:
@@ -1127,16 +1488,56 @@ class Cricket26BatController:
             if not was_pressed:
                 return
             button_target = self.config.key_button_map.get(key_name)
+            if button_target == "A":
+                self._set_ok_mute(False)
             if button_target:
-                self._set_target_held(button_target, False)
+                self._set_source_target_held(source_id, button_target, False)
+
+    def _wheel_steps(self, raw_delta: int) -> int:
+        """Convert Win32 wheel delta to symmetric detent steps for standard & scaled wheels."""
+        if raw_delta == 0:
+            return 0
+        now_perf = time.perf_counter()
+        if abs(raw_delta) >= 120:
+            self._wheel_accum = 0
+            self._wheel_last_perf = now_perf
+            return int(raw_delta / 120)
+
+        if (
+            (now_perf - self._wheel_last_perf) > WHEEL_ACCUM_RESET_SECONDS
+            or (self._wheel_accum > 0 and raw_delta < 0)
+            or (self._wheel_accum < 0 and raw_delta > 0)
+        ):
+            self._wheel_accum = 0
+
+        self._wheel_last_perf = now_perf
+        self._wheel_accum += raw_delta
+        steps = 0
+        while self._wheel_accum >= WHEEL_DETENT_THRESHOLD:
+            steps += 1
+            self._wheel_accum -= WHEEL_DETENT_THRESHOLD
+        while self._wheel_accum <= -WHEEL_DETENT_THRESHOLD:
+            steps -= 1
+            self._wheel_accum += WHEEL_DETENT_THRESHOLD
+        return steps
 
     # Low-level hook filters + pynput callbacks (mutually exclusive per event)
     def _mouse_event_filter(self, msg: int, data) -> bool:
-        if not (
-            self.config.suppress_game_inputs
-            and self.active_fast
-            and not is_own_process_foreground()
-        ):
+        # Fast-path exit on mouse movement so WH_MOUSE_LL never adds cursor latency
+        if msg == _WM_MOUSEWHEEL:
+            if not (self.config.suppress_game_inputs and self.active_fast):
+                return True
+            if self.config.scroll_action != "cycle_shot_mode":
+                return True
+            if is_own_process_foreground() or is_point_on_own_or_shell(data.pt.x, data.pt.y):
+                return True
+            raw_delta = wintypes.SHORT(data.mouseData >> 16).value
+            steps = self._wheel_steps(raw_delta)
+            if steps != 0:
+                self._input_queue.put_nowait(("mouse_scroll", steps))
+            listener = self.mouse_listener
+            if listener is not None:
+                listener.suppress_event()
             return True
 
         btn_map = {
@@ -1147,62 +1548,97 @@ class Cricket26BatController:
             _WM_MBUTTONDOWN: ("middle", True),
             _WM_MBUTTONUP: ("middle", False),
         }
-        if msg in btn_map:
-            btn_name, pressed = btn_map[msg]
-            if btn_name == "left" or btn_name in self.config.mouse_button_map:
-                self._input_queue.put_nowait(("mouse_click", btn_name, pressed))
-                assert self.mouse_listener is not None
-                self.mouse_listener.suppress_event()
-        elif msg == _WM_MOUSEWHEEL and self.config.scroll_action == "cycle_shot_mode":
-            dy = wintypes.SHORT(data.mouseData >> 16).value // 120
-            if dy != 0:
-                self._input_queue.put_nowait(("mouse_scroll", dy))
-            assert self.mouse_listener is not None
-            self.mouse_listener.suppress_event()
+        info = btn_map.get(msg)
+        if info is None:
+            return True
+
+        btn_name, pressed = info
+        if btn_name != "left" and btn_name not in self.config.mouse_button_map:
+            return True
+
+        if not pressed:
+            if btn_name in self._suppressed_mouse_down:
+                self._suppressed_mouse_down.discard(btn_name)
+                self._input_queue.put_nowait(("mouse_click", btn_name, False))
+                listener = self.mouse_listener
+                if listener is not None:
+                    listener.suppress_event()
+            return True
+
+        if not (self.config.suppress_game_inputs and self.active_fast):
+            return True
+        if is_own_process_foreground() or is_point_on_own_or_shell(data.pt.x, data.pt.y):
+            return True
+
+        self._suppressed_mouse_down.add(btn_name)
+        self._input_queue.put_nowait(("mouse_click", btn_name, True))
+        listener = self.mouse_listener
+        if listener is not None:
+            listener.suppress_event()
         return True
 
     def _keyboard_event_filter(self, msg: int, data) -> bool:
-        if not (
-            self.config.suppress_game_inputs
-            and self.active_fast
-            and not is_own_process_foreground()
-        ):
+        if msg in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
+            pressed = True
+        elif msg in (_WM_KEYUP, _WM_SYSKEYUP):
+            pressed = False
+        else:
             return True
 
         vk = int(data.vkCode)
-        if vk not in self._suppress_vks:
+        scan_code = int(data.scanCode)
+        key_name = _resolve_vk_key_name(vk, scan_code)
+        if not key_name or key_name in self.config.unmapped_keys or key_name == "f8":
             return True
 
-        if msg in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
-            key_name = _VK_TO_NAME.get(vk)
-            if key_name:
-                self._input_queue.put_nowait(("key", key_name, True))
-            assert self.keyboard_listener is not None
-            self.keyboard_listener.suppress_event()
-        elif msg in (_WM_KEYUP, _WM_SYSKEYUP):
-            key_name = _VK_TO_NAME.get(vk)
-            if key_name:
+        if not pressed:
+            if vk in self._suppressed_keys_down:
+                self._suppressed_keys_down.discard(vk)
                 self._input_queue.put_nowait(("key", key_name, False))
-            assert self.keyboard_listener is not None
-            self.keyboard_listener.suppress_event()
+                listener = self.keyboard_listener
+                if listener is not None:
+                    listener.suppress_event()
+            return True
+
+        is_mapped = (
+            vk in self._suppress_vks
+            or key_name in self.config.shot_mode_keys
+            or key_name in self.config.key_button_map
+        )
+        if not is_mapped:
+            return True
+        if not (self.config.suppress_game_inputs and self.active_fast):
+            return True
+        if is_own_process_foreground():
+            return True
+
+        self._suppressed_keys_down.add(vk)
+        self._input_queue.put_nowait(("key", key_name, True))
+        listener = self.keyboard_listener
+        if listener is not None:
+            listener.suppress_event()
         return True
 
-    def _on_click(self, _x: int, _y: int, button: mouse.Button, pressed: bool) -> None:
-        if pressed and is_own_process_foreground():
-            return
+    def _on_click(self, x: int, y: int, button: mouse.Button, pressed: bool) -> None:
         btn_name = button.name.lower() if button.name else ""
-        if btn_name:
-            self._handle_mouse_click(btn_name, pressed)
+        if not btn_name:
+            return
+        if pressed and (is_own_process_foreground() or is_point_on_own_or_shell(x, y)):
+            return
+        self._handle_mouse_click(btn_name, pressed)
 
-    def _on_scroll(self, _x: int, _y: int, _dx: int, dy: int) -> None:
-        if is_own_process_foreground():
+    def _on_scroll(self, x: int, y: int, _dx: int, dy: int) -> None:
+        if is_own_process_foreground() or is_point_on_own_or_shell(x, y):
             return
         self._handle_mouse_scroll(dy)
 
     def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         key_name = normalize_key(key)
-        if key_name:
-            self._handle_key_name(key_name, True)
+        if not key_name:
+            return
+        if key_name != "f8" and is_own_process_foreground():
+            return
+        self._handle_key_name(key_name, True)
 
     def _on_key_release(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         key_name = normalize_key(key)
@@ -1226,14 +1662,41 @@ class Cricket26BatController:
             elif kind == "key":
                 self._handle_key_name(item[1], item[2])
 
-    def _sleep_interruptible(self, seconds: float) -> bool:
-        """Sleep up to `seconds`; return False if stop_event was triggered."""
+    def _sleep_interruptible(
+        self, seconds: float, abort_event: threading.Event | None = None
+    ) -> bool:
+        """Sleep up to `seconds`; return False if stop_event or abort_event triggers."""
         if seconds <= 0:
             return not (self.stop_event and self.stop_event.is_set())
+        if abort_event is not None:
+            deadline = time.perf_counter() + seconds
+            while True:
+                if self.stop_event and self.stop_event.is_set():
+                    return False
+                if abort_event.is_set():
+                    return False
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    return True
+                abort_event.wait(timeout=min(rem, 0.015))
         if self.stop_event is not None:
             return not self.stop_event.wait(timeout=seconds)
         time.sleep(seconds)
         return True
+
+    def _pre_commit_modifier(self, shot_modifier: str) -> None:
+        """Assert shot modifier ahead of Right Stick during confirmation to cut lag."""
+        if shot_modifier == "NONE":
+            return
+        with self.gamepad_lock:
+            self.shot_modifier = shot_modifier
+            self._sync_gamepad_locked()
+
+    def _clear_pre_commit_modifier(self) -> None:
+        with self.gamepad_lock:
+            if not self.shot_active and self.shot_modifier != "NONE":
+                self.shot_modifier = "NONE"
+                self._sync_gamepad_locked()
 
     def _execute_shot(
         self,
@@ -1242,6 +1705,7 @@ class Cricket26BatController:
         speed: float,
         shot_modifier: str,
         reason: str = "",
+        already_committed_sec: float = 0.0,
     ) -> None:
         """Apply shot modifier (if any), hold Right Stick for Pro Controls, and clear."""
         shot_label = SHOT_MODE_LABELS[shot_modifier]
@@ -1250,10 +1714,16 @@ class Cricket26BatController:
         summary = f"{shot_label}{tag} | {direction_str} | speed={speed:.0f}"
         self._emit_log(f"[SHOT] {shot_label}{tag} | speed={speed:.1f} | dir={direction_str}")
 
+        self._shot_abort_event.clear()
+        remaining_commit = 0.0
+        if shot_modifier != "NONE" and already_committed_sec < PRE_SWING_COMMIT_DELAY:
+            remaining_commit = PRE_SWING_COMMIT_DELAY - already_committed_sec
+
         with self.gamepad_lock:
             self.last_shot_summary = summary
+            self.shot_started_at = time.monotonic()
             self.shot_modifier = shot_modifier
-            if shot_modifier == "NONE":
+            if remaining_commit <= 0.0:
                 self.shot_stick = (stick_x, stick_y)
                 self.shot_active = True
             else:
@@ -1261,8 +1731,8 @@ class Cricket26BatController:
             self._sync_gamepad_locked()
         self._notify_state()
 
-        if shot_modifier != "NONE":
-            if self._sleep_interruptible(PRE_SWING_COMMIT_DELAY):
+        if remaining_commit > 0.0:
+            if self._sleep_interruptible(remaining_commit, self._shot_abort_event):
                 with self.state_lock:
                     still_active = self.active
                 if still_active:
@@ -1274,7 +1744,7 @@ class Cricket26BatController:
 
         with self.state_lock:
             hold_time = self.config.hold_time
-        self._sleep_interruptible(hold_time)
+        self._sleep_interruptible(hold_time, self._shot_abort_event)
 
         with self.gamepad_lock:
             self.shot_active = False
@@ -1311,7 +1781,7 @@ class Cricket26BatController:
         self._emit_log(f"[STATUS] ACTIVE | Shot mode: {SHOT_MODE_LABELS[self.selected_shot_mode]}")
 
     def run(self) -> None:
-        """Start Raw Input + hooks and run the MetaShot swing-detection loop."""
+        """Start Raw Input + hooks and run the low-latency MetaShot swing-detection loop."""
         self._print_banner()
 
         self.motion_source.start()
@@ -1332,112 +1802,187 @@ class Cricket26BatController:
         self.keyboard_listener.start()
         self._notify_state()
 
-        last_shot_time = time.monotonic() - self.config.cooldown
-        next_tick = time.perf_counter() + (1.0 / self.config.poll_hz)
+        running_as_admin = is_process_admin()
+        last_elevated_warn_at = 0.0
+        last_admin_check = 0.0
+
+        last_shot_start = time.monotonic() - self.config.cooldown
+        last_shot_end = time.monotonic() - FOLLOW_THROUGH_GUARD_SECONDS
         window: collections.deque[tuple[float, float, float]] = collections.deque()
 
         integrating = False
-        int_start = 0.0
+        int_start_perf = 0.0
         int_dx = 0.0
         int_dy = 0.0
         int_peak_speed = 0.0
+        pre_commit_mod = "NONE"
+        pre_commit_perf = 0.0
+        was_muted = False
 
         try:
-            while not (self.stop_event and self.stop_event.is_set()):
-                with self.state_lock:
-                    cfg = self.config
-                poll_interval = 1.0 / cfg.poll_hz
+            with _HighResTimer(1):
+                while not (self.stop_event and self.stop_event.is_set()):
+                    with self.state_lock:
+                        cfg = self.config
+                    poll_interval = min(1.0 / cfg.poll_hz, 0.015)
 
-                sleep_for = next_tick - time.perf_counter()
-                if not self._sleep_interruptible(sleep_for):
-                    break
-                next_tick = time.perf_counter() + poll_interval
-                now_mono = time.monotonic()
+                    if integrating:
+                        rem = SWING_CONFIRM_SECONDS - (time.perf_counter() - int_start_perf)
+                        if rem > 0.0:
+                            self.motion_source.wait_motion(timeout=min(rem, poll_interval))
+                    else:
+                        self.motion_source.wait_motion(timeout=poll_interval)
 
-                fallback_pos = self.mouse_ctrl.position
-                with self.state_lock:
-                    if self.reset_pos_requested:
-                        self.motion_source.reset(fallback_pos)
+                    if self.stop_event and self.stop_event.is_set():
+                        break
+
+                    now_mono = time.monotonic()
+                    now_perf = time.perf_counter()
+
+                    if not running_as_admin and (now_mono - last_admin_check) >= 1.5:
+                        last_admin_check = now_mono
+                        if is_foreground_process_elevated() and (now_mono - last_elevated_warn_at) >= 30.0:
+                            last_elevated_warn_at = now_mono
+                            self._emit_log(
+                                "[WARN] Focused app/game is running as Administrator — click "
+                                "'Switch to Admin' (or launch start_bat_admin.bat) so remote "
+                                "buttons & suppression work inside the game."
+                            )
+
+                    fallback_pos = self.mouse_ctrl.position
+                    with self.state_lock:
+                        if self.reset_pos_requested:
+                            self.motion_source.reset(fallback_pos)
+                            window.clear()
+                            integrating = False
+                            if pre_commit_mod != "NONE":
+                                pre_commit_mod = "NONE"
+                                self._clear_pre_commit_modifier()
+                            self.reset_pos_requested = False
+                            continue
+                        is_active = self.active
+                        muted_now = (self._ok_mute_count > 0) or (now_mono < self._ignore_swing_until)
+
+                    samples = self.motion_source.drain_samples(fallback_pos, now_perf)
+
+                    if not is_active or muted_now:
                         window.clear()
                         integrating = False
-                        self.reset_pos_requested = False
-                        continue
-                    is_active = self.active
-                    ignore_until = self._ignore_swing_until
-
-                dx, dy = self.motion_source.drain_delta(fallback_pos)
-
-                if not is_active or now_mono < ignore_until:
-                    window.clear()
-                    integrating = False
-                    continue
-
-                window.append((now_mono, dx, dy))
-                while window and (now_mono - window[0][0]) > SWING_WINDOW_SECONDS:
-                    window.popleft()
-
-                sum_dx = sum(item[1] for item in window)
-                sum_dy = sum(item[2] for item in window)
-                span = max(0.015, now_mono - window[0][0]) if len(window) >= 2 else poll_interval
-                speed = math.hypot(sum_dx, sum_dy) * (0.02 / span)
-
-                if integrating:
-                    int_dx += dx
-                    int_dy += dy
-                    if speed > int_peak_speed:
-                        int_peak_speed = speed
-                    if (now_mono - int_start) < SWING_INTEGRATION_SECONDS:
+                        if pre_commit_mod != "NONE":
+                            pre_commit_mod = "NONE"
+                            self._clear_pre_commit_modifier()
+                        was_muted = True
                         continue
 
-                    integrating = False
-                    net_mag = math.hypot(int_dx, int_dy)
-                    int_span = max(0.015, now_mono - int_start)
-                    net_speed = net_mag * (0.02 / int_span)
-                    if net_mag < 5.0 or net_speed < (cfg.swing_threshold * 0.65):
+                    if was_muted:
+                        was_muted = False
+                        window.clear()
+                        self.motion_source.reset(fallback_pos, ignore_abs_sec=0.04)
+                        continue
+
+                    for sample in samples:
+                        window.append(sample)
+                    while window and (now_perf - window[0][0]) > SWING_WINDOW_SECONDS:
+                        window.popleft()
+
+                    _, _, speed = compute_window_speed(window, now_perf, poll_interval)
+
+                    if integrating:
+                        for _, sdx, sdy in samples:
+                            if (sdx * int_dx + sdy * int_dy) > 0.0:
+                                int_dx += sdx
+                                int_dy += sdy
+                        if speed > int_peak_speed:
+                            int_peak_speed = speed
+                        if (now_perf - int_start_perf) < SWING_CONFIRM_SECONDS:
+                            continue
+
+                        integrating = False
+                        net_mag = math.hypot(int_dx, int_dy)
+                        if net_mag < 4.0:
+                            if pre_commit_mod != "NONE":
+                                pre_commit_mod = "NONE"
+                                self._clear_pre_commit_modifier()
+                            window.clear()
+                            continue
+
+                        stick_x = clamp_unit(int_dx / net_mag)
+                        stick_y = clamp_unit(-int_dy / net_mag)
+                        peak_used = max(int_peak_speed, speed)
+
+                        with self.state_lock:
+                            if not self.active:
+                                if pre_commit_mod != "NONE":
+                                    pre_commit_mod = "NONE"
+                                    self._clear_pre_commit_modifier()
+                                continue
+                            if self.selected_shot_mode != "NONE":
+                                shot_modifier = self.selected_shot_mode
+                                reason = ""
+                            elif cfg.ok_action == "tap_A_hold_loft" and self.left_button_down:
+                                shot_modifier = cfg.ok_hold_modifier
+                                self.swing_during_hold = True
+                                reason = "OK hold"
+                            elif (
+                                cfg.auto_power_loft
+                                and peak_used >= (cfg.swing_threshold * cfg.power_loft_multiplier)
+                            ):
+                                shot_modifier = "LT"
+                                reason = "Power Loft"
+                            else:
+                                shot_modifier = "NONE"
+                                reason = ""
+
+                        committed_elapsed = (
+                            (now_perf - pre_commit_perf)
+                            if (pre_commit_mod != "NONE" and pre_commit_mod == shot_modifier)
+                            else 0.0
+                        )
+                        pre_commit_mod = "NONE"
+                        last_shot_start = time.monotonic()
+                        self._execute_shot(
+                            stick_x,
+                            stick_y,
+                            peak_used,
+                            shot_modifier,
+                            reason=reason,
+                            already_committed_sec=committed_elapsed,
+                        )
+                        last_shot_end = time.monotonic()
+                        self.motion_source.reset(self.mouse_ctrl.position, ignore_abs_sec=0.04)
                         window.clear()
                         continue
 
-                    stick_x = clamp_unit(int_dx / net_mag)
-                    stick_y = clamp_unit(-int_dy / net_mag)
-                    peak_used = max(int_peak_speed, net_speed)
+                    if speed < cfg.swing_threshold:
+                        continue
+                    if (now_mono - last_shot_start) < cfg.cooldown:
+                        continue
+                    if (now_mono - last_shot_end) < FOLLOW_THROUGH_GUARD_SECONDS:
+                        continue
+
+                    surge_dx, surge_dy = extract_surge_vector(window)
+                    if math.hypot(surge_dx, surge_dy) <= 0.0:
+                        continue
 
                     with self.state_lock:
                         if not self.active:
                             continue
                         if self.selected_shot_mode != "NONE":
-                            shot_modifier = self.selected_shot_mode
-                            reason = ""
+                            pre_commit_mod = self.selected_shot_mode
                         elif cfg.ok_action == "tap_A_hold_loft" and self.left_button_down:
-                            shot_modifier = cfg.ok_hold_modifier
-                            self.swing_during_hold = True
-                            reason = "OK hold"
-                        elif (
-                            cfg.auto_power_loft
-                            and peak_used >= (cfg.swing_threshold * cfg.power_loft_multiplier)
-                        ):
-                            shot_modifier = "LT"
-                            reason = "Power Loft"
+                            pre_commit_mod = cfg.ok_hold_modifier
                         else:
-                            shot_modifier = "NONE"
-                            reason = ""
+                            pre_commit_mod = "NONE"
 
-                    self._execute_shot(stick_x, stick_y, peak_used, shot_modifier, reason=reason)
-                    self.motion_source.reset(self.mouse_ctrl.position)
-                    window.clear()
-                    last_shot_time = time.monotonic()
-                    next_tick = time.perf_counter() + poll_interval
-                    continue
+                    if pre_commit_mod != "NONE":
+                        pre_commit_perf = now_perf
+                        self._pre_commit_modifier(pre_commit_mod)
 
-                if speed < cfg.swing_threshold:
-                    continue
-                if (now_mono - last_shot_time) < cfg.cooldown:
-                    continue
-
-                integrating = True
-                int_start = now_mono
-                int_dx = sum_dx
-                int_dy = sum_dy
-                int_peak_speed = speed
+                    integrating = True
+                    int_start_perf = now_perf
+                    int_dx = surge_dx
+                    int_dy = surge_dy
+                    int_peak_speed = speed
         except KeyboardInterrupt:
             self._emit_log("\n[EXIT] Ctrl+C detected. Resetting virtual controller...")
         finally:
@@ -1486,7 +2031,7 @@ def measure_flicks(
     motion_source.start()
     motion_source.reset(mouse_ctrl.position)
 
-    poll_interval = 1.0 / poll_hz
+    poll_interval = min(1.0 / poll_hz, 0.015)
     window: collections.deque[tuple[float, float, float]] = collections.deque()
 
     flick_peaks: list[float] = []
@@ -1496,65 +2041,59 @@ def measure_flicks(
     below_floor_since: float | None = None
 
     start_mono = time.monotonic()
-    next_tick = time.perf_counter() + poll_interval
     last_announced_sec = int(duration)
     cancelled = False
 
     try:
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                cancelled = True
-                break
+        with _HighResTimer(1):
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
 
-            now_mono = time.monotonic()
-            elapsed = now_mono - start_mono
-            if elapsed >= duration:
-                break
+                now_mono = time.monotonic()
+                elapsed = now_mono - start_mono
+                if elapsed >= duration:
+                    break
 
-            if on_progress is not None:
-                on_progress(min(1.0, elapsed / duration))
+                if on_progress is not None:
+                    on_progress(min(1.0, elapsed / duration))
 
-            remaining = int(math.ceil(duration - elapsed))
-            if remaining != last_announced_sec and remaining in (5, 3, 2, 1):
-                emit(f"[CALIBRATE] {remaining}s remaining...")
-                last_announced_sec = remaining
+                remaining = int(math.ceil(duration - elapsed))
+                if remaining != last_announced_sec and remaining in (5, 3, 2, 1):
+                    emit(f"[CALIBRATE] {remaining}s remaining...")
+                    last_announced_sec = remaining
 
-            sleep_for = next_tick - time.perf_counter()
-            if sleep_for > 0:
-                if stop_event is not None:
-                    if stop_event.wait(timeout=sleep_for):
-                        cancelled = True
-                        break
-                else:
-                    time.sleep(sleep_for)
-            next_tick = time.perf_counter() + poll_interval
-            now_mono = time.monotonic()
+                motion_source.wait_motion(timeout=poll_interval)
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
 
-            dx, dy = motion_source.drain_delta(mouse_ctrl.position)
-            window.append((now_mono, dx, dy))
-            while window and (now_mono - window[0][0]) > SWING_WINDOW_SECONDS:
-                window.popleft()
+                now_mono = time.monotonic()
+                now_perf = time.perf_counter()
+                samples = motion_source.drain_samples(mouse_ctrl.position, now_perf)
+                for sample in samples:
+                    window.append(sample)
+                while window and (now_perf - window[0][0]) > SWING_WINDOW_SECONDS:
+                    window.popleft()
 
-            sum_dx = sum(item[1] for item in window)
-            sum_dy = sum(item[2] for item in window)
-            span = max(0.015, now_mono - window[0][0]) if len(window) >= 2 else poll_interval
-            speed = math.hypot(sum_dx, sum_dy) * (0.02 / span)
-            raw_speeds.append(speed)
+                _, _, speed = compute_window_speed(window, now_perf, poll_interval)
+                raw_speeds.append(speed)
 
-            if speed >= CALIBRATION_NOISE_FLOOR:
-                in_burst = True
-                below_floor_since = None
-                if speed > burst_peak:
-                    burst_peak = speed
-            elif in_burst:
-                if below_floor_since is None:
-                    below_floor_since = now_mono
-                elif (now_mono - below_floor_since) >= CALIBRATION_GAP_SECONDS:
-                    flick_peaks.append(burst_peak)
-                    emit(f"[FLICK #{len(flick_peaks)}] peak={burst_peak:.1f}")
-                    in_burst = False
-                    burst_peak = 0.0
+                if speed >= CALIBRATION_NOISE_FLOOR:
+                    in_burst = True
                     below_floor_since = None
+                    if speed > burst_peak:
+                        burst_peak = speed
+                elif in_burst:
+                    if below_floor_since is None:
+                        below_floor_since = now_mono
+                    elif (now_mono - below_floor_since) >= CALIBRATION_GAP_SECONDS:
+                        flick_peaks.append(burst_peak)
+                        emit(f"[FLICK #{len(flick_peaks)}] peak={burst_peak:.1f}")
+                        in_burst = False
+                        burst_peak = 0.0
+                        below_floor_since = None
 
         if not cancelled and in_burst and burst_peak >= CALIBRATION_NOISE_FLOOR:
             flick_peaks.append(burst_peak)
@@ -1686,6 +2225,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     """Entry point: load config, run utility mode, or start ViGEmBus gamepad loop."""
+    enable_dpi_awareness()
     args = parse_args()
     if args.inspect:
         return run_inspect()

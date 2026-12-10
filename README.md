@@ -1,6 +1,6 @@
 # XboxToRemote — Cricket 26 MetaShot-Style Magic Remote Controller
 
-Motion-controlled virtual Xbox 360 gamepad and input mapper for **Cricket 26** on Windows. Turns an **LG Magic Remote** (or any air-mouse over Sunshine / Moonlight) into a MetaShot-style motion bat with **Raw Input** gyro tracking, smooth 30 ms swing integration, auto-power lofting, and zero game input conflicts — while keeping **Left Stick foot movement** and **`I / J / K / L`** untouched.
+Motion-controlled virtual Xbox 360 gamepad and input mapper for **Cricket 26** on Windows. Turns an **LG Magic Remote** (or any air-mouse over Sunshine / Moonlight) into a low-latency MetaShot-style motion bat with **event-driven Windows Raw Input** gyro tracking, 10 ms forward-aligned stroke confirmation, auto-power lofting, and game-input suppression — while keeping **Left Stick foot movement** and **`I / J / K / L`** untouched.
 
 ---
 
@@ -19,17 +19,19 @@ Download the latest standalone **`Cricket26Bat.exe`** from the **[Releases](http
 
 | Remote Input | Action in Cricket 26 |
 | --- | --- |
-| **Normal Swing (Air-Mouse)** | Grounded shot in swing direction (Right Stick, 0.28s hold) |
+| **Normal Swing (Air-Mouse)** | Grounded shot in swing direction (Right Stick, 0.18s hold, ~10 ms response) |
 | **Hard Power Swing** | **Auto-Loft (`LT`)** for sixes when speed >= 2x threshold |
 | **Remote `1` – `5`** | Select shot style: `1` Standard, `2` Lofted (`LT`), `3` Defensive (`RT`), `4` Unorthodox (`LB`), `5` Precision (`RB`) |
 | **Scroll Wheel Up / Down** | Cycle all 6 shot styles (includes `LT+RB` Chip) |
-| **OK (`Left Click` or `Enter`)** | **Xbox `A` — Run between wickets / Confirm** (instant 140 ms minimum pulse; click-jitter muted so pressing OK never misfires a swing) |
+| **OK (`Left Click` or `Enter`)** | **Xbox `A` — Run between wickets / Confirm** (double-tap ready; click-jitter muted so pressing OK never misfires a swing) |
 | **Yellow Button / Right Click** | Xbox `B` (Cancel run / Back) |
 | **Middle Click** | Xbox `R3` |
 | **Remote `6` / `7` / `8` / `9` / `0`** | Xbox `X` (Queue) / `Y` (Dive) / `L3` (Leave) / `Start` / `Back` |
 | **Remote Arrow Ring** | Xbox `D-Pad` (`Up` / `Down` / `Left` / `Right`) |
 | **`F8`** (or **Pause** button) | Pause / Resume controller safely for menus |
 | **Left Stick & `I / J / K / L`** | **Unmapped** |
+
+> **Moonlight Tip:** In Moonlight TV settings, disable **"Optimize mouse for remote desktop / Absolute mouse"** so the Magic Remote sends edge-free relative gyro deltas across full 360° shots.
 
 ---
 
