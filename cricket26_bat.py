@@ -83,33 +83,39 @@ DEFAULT_SHOT_MODE_KEYS = {
 
 DEFAULT_MOUSE_BUTTON_MAP = {
     "right": "B",
-    "middle": "R3",
 }
 
 DEFAULT_KEY_BUTTON_MAP = {
-    "enter": "A",
-    "6": "X",
-    "7": "Y",
+    "up": "Y",
+    "down": "A",
+    "left": "X",
+    "right": "B",
+    "6": "R3",
+    "7": "DPAD_UP",
     "8": "L3",
     "9": "START",
     "0": "BACK",
-    "up": "DPAD_UP",
-    "down": "DPAD_DOWN",
-    "left": "DPAD_LEFT",
-    "right": "DPAD_RIGHT",
+}
+
+BAT_ORIENTATION_PRESETS: dict[str, tuple[str, tuple[float, float], tuple[float, float]]] = {
+    "standard": ("Standard (Tip Forward=Straight, Right=Off)", (0.0, -1.0), (1.0, 0.0)),
+    "bat_flip_h": ("Bat Mirror L/R (Swap Off/Leg)", (0.0, -1.0), (-1.0, 0.0)),
+    "bat_rot_90_cw": ("Bat Sideways 90 deg CW", (1.0, 0.0), (0.0, 1.0)),
+    "bat_rot_90_ccw": ("Bat Sideways 90 deg CCW", (-1.0, 0.0), (0.0, -1.0)),
+    "bat_flip_v": ("Bat Flip Up/Down", (0.0, 1.0), (1.0, 0.0)),
+    "bat_flip_both": ("Bat Flipped 180 deg", (0.0, 1.0), (-1.0, 0.0)),
 }
 
 # Timing & MetaShot swing integration constants
 PRE_SWING_COMMIT_DELAY = 0.010       # 10 ms lead only when modifier was not pre-committed
 SWING_WINDOW_SECONDS = 0.032         # 32 ms active stroke lookback window
-SWING_CONFIRM_SECONDS = 0.010        # 10 ms forward-aligned confirm (cuts lag & stops rebound)
+SWING_CONFIRM_SECONDS = 0.016        # 16 ms confirm with backlift-reversal guard
+SWING_CONFIRM_MAX_SECONDS = 0.026    # Cap if stroke reverses onto stronger forward swing
 ABS_TELEPORT_GAP_SECONDS = 0.450     # Only treat huge single-packet jumps as cursor wakeups
 ABS_TELEPORT_MAX_PX = 380.0
 MIN_NET_SWING_MAG = 2.5
 FOLLOW_THROUGH_GUARD_SECONDS = 0.140 # Settling time after stick returns to neutral
 ABORTABLE_SHOT_MIN_HOLD = 0.060      # Allow Run (A) / Cancel (B) to clear hold after 60 ms
-OK_JITTER_MUTE_SECONDS = 0.065       # Suppress click-shake while held + 65 ms after OK tap
-QUICK_TAP_MAX_SECONDS = 0.45         # Legacy tap-A max hold when ok_action == tap_A_hold_loft
 MIN_BUTTON_HOLD_DEFAULT = 0.065      # 4 frames @ 60Hz so button taps register yet allow double-taps
 MIN_BUTTON_HOLD_OVERRIDES = {"A": 0.075}
 DOUBLE_TAP_RELEASE_GAP = 0.018       # Clean gap when re-tapping before a delayed release finishes
@@ -177,6 +183,51 @@ for _vk_code, _kname in _VK_TO_NAME.items():
     _NAME_TO_VKS[_kname] = (*_NAME_TO_VKS[_kname], _vk_code)
 
 
+def _normalize_2d(vx: float, vy: float) -> Tuple[float, float]:
+    """Normalize a 2D vector, raising ValueError if zero-length."""
+    mag = math.hypot(vx, vy)
+    if mag <= 1e-6:
+        raise ValueError("Calibration vector cannot be zero length.")
+    return (vx / mag, vy / mag)
+
+
+def build_bat_basis_from_swings(
+    forward_raw: Tuple[float, float],
+    right_raw: Tuple[float, float],
+) -> tuple[Tuple[float, float], Tuple[float, float]]:
+    """Build orthonormal `(forward_vec, right_vec)` axes from Straight & Off-Cut swings."""
+    fx, fy = _normalize_2d(float(forward_raw[0]), float(forward_raw[1]))
+    rx, ry = _normalize_2d(float(right_raw[0]), float(right_raw[1]))
+    dot = rx * fx + ry * fy
+    ortho_x = rx - dot * fx
+    ortho_y = ry - dot * fy
+    ortho_mag = math.hypot(ortho_x, ortho_y)
+    if ortho_mag < 0.25:
+        raise ValueError(
+            "Straight Drive and Off-Side swings were too similar in angle. "
+            "Swing Straight forward for Step 1 and cleanly right/off-side for Step 2."
+        )
+    return (round(fx, 4), round(fy, 4)), (
+        round(ortho_x / ortho_mag, 4),
+        round(ortho_y / ortho_mag, 4),
+    )
+
+
+def project_bat_stick(
+    dx: float,
+    dy: float,
+    forward_vec: Tuple[float, float],
+    right_vec: Tuple[float, float],
+) -> Tuple[float, float]:
+    """Project raw sensor delta `(dx, dy)` onto calibrated `(stick_x, stick_y)` bat axes."""
+    proj_x = dx * right_vec[0] + dy * right_vec[1]
+    proj_y = dx * forward_vec[0] + dy * forward_vec[1]
+    mag = math.hypot(proj_x, proj_y)
+    if mag <= 1e-6:
+        return (0.0, 0.0)
+    return clamp_unit(proj_x / mag), clamp_unit(proj_y / mag)
+
+
 @dataclasses.dataclass(frozen=True)
 class BatConfig:
     """Validated runtime settings and remote bindings for Cricket 26."""
@@ -186,8 +237,9 @@ class BatConfig:
     hold_time: float
     cooldown: float
     poll_hz: float
-    ok_action: str
-    ok_hold_modifier: str
+    bat_orientation: str
+    bat_forward_vec: Tuple[float, float]
+    bat_right_vec: Tuple[float, float]
     auto_power_loft: bool
     power_loft_multiplier: float
     suppress_game_inputs: bool
@@ -200,14 +252,16 @@ class BatConfig:
 
 def build_default_config_dict() -> dict:
     """Return default config.json values tuned for LG Magic Remote & Cricket 26."""
+    _, fwd, right = BAT_ORIENTATION_PRESETS["standard"]
     return {
         "resolution_preset": "1080p",
         "swing_threshold": 60,
         "hold_time": 0.20,
         "cooldown": 0.35,
         "poll_hz": 125,
-        "ok_action": "A",
-        "ok_hold_modifier": "LT",
+        "bat_orientation": "standard",
+        "bat_forward_vec": [fwd[0], fwd[1]],
+        "bat_right_vec": [right[0], right[1]],
         "auto_power_loft": True,
         "power_loft_multiplier": 2.0,
         "suppress_game_inputs": True,
@@ -305,15 +359,31 @@ def load_config(path: Path) -> BatConfig:
     hold_time = float(raw.get("hold_time", 0.20))
     cooldown = float(raw.get("cooldown", 0.35))
     poll_hz = float(raw.get("poll_hz", 125))
-    ok_action = str(raw.get("ok_action", "A")).strip()
-    if ok_action.lower() == "tap_a_hold_loft":
-        ok_action = "tap_A_hold_loft"
-    elif ok_action.upper() == "A":
-        ok_action = "A"
+    bat_orientation = str(raw.get("bat_orientation", "standard")).strip().lower()
+    if bat_orientation in BAT_ORIENTATION_PRESETS:
+        _, default_fwd, default_right = BAT_ORIENTATION_PRESETS[bat_orientation]
+    elif bat_orientation == "custom":
+        default_fwd, default_right = (0.0, -1.0), (1.0, 0.0)
     else:
-        raise ValueError("ok_action must be 'A' or 'tap_A_hold_loft'.")
+        valid_orient = ", ".join([*BAT_ORIENTATION_PRESETS.keys(), "custom"])
+        raise ValueError(f"Invalid bat_orientation '{bat_orientation}'. Choose one of: {valid_orient}")
 
-    ok_modifier = str(raw.get("ok_hold_modifier", "LT")).strip().upper()
+    raw_fwd = raw.get("bat_forward_vec", list(default_fwd))
+    raw_right = raw.get("bat_right_vec", list(default_right))
+    if not (isinstance(raw_fwd, list) and len(raw_fwd) == 2):
+        raise ValueError("bat_forward_vec must be a 2-element JSON array [x, y].")
+    if not (isinstance(raw_right, list) and len(raw_right) == 2):
+        raise ValueError("bat_right_vec must be a 2-element JSON array [x, y].")
+    if bat_orientation in BAT_ORIENTATION_PRESETS and "bat_orientation" in raw and (
+        "bat_forward_vec" not in raw or "bat_right_vec" not in raw
+    ):
+        bat_forward_vec, bat_right_vec = default_fwd, default_right
+    else:
+        bat_forward_vec, bat_right_vec = build_bat_basis_from_swings(
+            (float(raw_fwd[0]), float(raw_fwd[1])),
+            (float(raw_right[0]), float(raw_right[1])),
+        )
+
     auto_power_loft = bool(raw.get("auto_power_loft", True))
     power_loft_multiplier = float(raw.get("power_loft_multiplier", 2.0))
     suppress_game_inputs = bool(raw.get("suppress_game_inputs", True))
@@ -328,34 +398,31 @@ def load_config(path: Path) -> BatConfig:
         raise ValueError("poll_hz must be > 0.")
     if power_loft_multiplier < 1.1:
         raise ValueError("power_loft_multiplier must be >= 1.1.")
-    if ok_modifier not in SHOT_MODE_PARTS or ok_modifier == "NONE":
-        valid_mods = ", ".join(m for m in SHOT_MODE_ORDER if m != "NONE")
-        raise ValueError(f"Invalid ok_hold_modifier '{ok_modifier}'. Choose one of: {valid_mods}")
 
     raw_unmapped = raw.get("unmapped_keys", list(DEFAULT_UNMAPPED_KEYS))
     if not isinstance(raw_unmapped, list):
         raise ValueError("unmapped_keys must be a JSON array.")
     unmapped_keys = frozenset(str(k).strip().lower() for k in raw_unmapped if str(k).strip())
+    wheel_forbidden = frozenset({"enter"})
 
     shot_mode_keys = _validate_target_map(
         raw.get("shot_mode_keys", DEFAULT_SHOT_MODE_KEYS),
         "shot_mode_keys",
         frozenset(SHOT_MODE_ORDER),
-        forbidden_keys=unmapped_keys,
+        forbidden_keys=unmapped_keys | wheel_forbidden,
     )
     mouse_button_map = _validate_target_map(
         raw.get("mouse_button_map", DEFAULT_MOUSE_BUTTON_MAP),
         "mouse_button_map",
         VALID_XBOX_TARGETS,
+        forbidden_keys=frozenset({"left", "middle"}),
     )
-    if "left" in mouse_button_map:
-        raise ValueError("mouse_button_map cannot bind 'left' (controlled by ok_action).")
 
     key_button_map = _validate_target_map(
         raw.get("key_button_map", DEFAULT_KEY_BUTTON_MAP),
         "key_button_map",
         VALID_XBOX_TARGETS,
-        forbidden_keys=unmapped_keys,
+        forbidden_keys=unmapped_keys | wheel_forbidden,
     )
     overlap = set(shot_mode_keys) & set(key_button_map)
     if overlap:
@@ -369,8 +436,9 @@ def load_config(path: Path) -> BatConfig:
         hold_time=hold_time,
         cooldown=cooldown,
         poll_hz=poll_hz,
-        ok_action=ok_action,
-        ok_hold_modifier=ok_modifier,
+        bat_orientation=bat_orientation,
+        bat_forward_vec=bat_forward_vec,
+        bat_right_vec=bat_right_vec,
         auto_power_loft=auto_power_loft,
         power_loft_multiplier=power_loft_multiplier,
         suppress_game_inputs=suppress_game_inputs,
@@ -1068,14 +1136,9 @@ class Cricket26BatController:
 
         # Input/mode state protected by state_lock
         self.selected_shot_mode = "NONE"
-        self.left_button_down = False
-        self.left_press_time = 0.0
-        self.swing_during_hold = False
         self.f8_down = False
         self.pressed_keys: set[str] = set()
         self.reset_pos_requested = False
-        self._ok_mute_count = 0
-        self._ignore_swing_until = 0.0
 
         # Virtual controller state protected by gamepad_lock
         self.held_buttons: set[str] = set()
@@ -1100,7 +1163,7 @@ class Cricket26BatController:
     def _build_suppress_vks(cfg: BatConfig) -> frozenset[int]:
         vks: set[int] = set()
         for key_name in (*cfg.shot_mode_keys.keys(), *cfg.key_button_map.keys()):
-            if key_name in cfg.unmapped_keys or key_name == "f8":
+            if key_name in cfg.unmapped_keys or key_name in ("f8", "enter"):
                 continue
             vks.update(_NAME_TO_VKS.get(key_name, ()))
         return frozenset(vks)
@@ -1153,8 +1216,7 @@ class Cricket26BatController:
         self._emit_log(
             f"[CONFIG] Updated: threshold={new_config.swing_threshold:.1f}, "
             f"hold={new_config.hold_time:.2f}s, cooldown={new_config.cooldown:.2f}s, "
-            f"poll={new_config.poll_hz:.0f} Hz, ok_action={new_config.ok_action}, "
-            f"auto_loft={new_config.auto_power_loft}"
+            f"grip={new_config.bat_orientation}, auto_loft={new_config.auto_power_loft}"
         )
         self._notify_state()
 
@@ -1173,10 +1235,7 @@ class Cricket26BatController:
         with self.state_lock:
             self.active = active
             self.active_fast = active
-            self.left_button_down = False
-            self.swing_during_hold = False
             self.pressed_keys.clear()
-            self._ok_mute_count = 0
             if active:
                 self.reset_pos_requested = True
             mode_label = SHOT_MODE_LABELS[self.selected_shot_mode]
@@ -1352,82 +1411,10 @@ class Cricket26BatController:
             self._sync_gamepad_locked()
         self._notify_state()
 
-    def _tap_xbox_button(self, target: str, source_label: str) -> None:
-        """Momentarily tap a virtual Xbox button with reliable frame-safe duration."""
-        hold_sec = MIN_BUTTON_HOLD_OVERRIDES.get(target, MIN_BUTTON_HOLD_DEFAULT)
-        with self.gamepad_lock:
-            self.tap_counts[target] = self.tap_counts.get(target, 0) + 1
-            self._sync_gamepad_locked()
-        self._notify_state()
-        self._emit_log(f"[ACTION] Tap Xbox {target} ({source_label})")
-        time.sleep(hold_sec)
-        with self.gamepad_lock:
-            remaining = self.tap_counts.get(target, 1) - 1
-            if remaining > 0:
-                self.tap_counts[target] = remaining
-            else:
-                self.tap_counts.pop(target, None)
-            self._sync_gamepad_locked()
-        self._notify_state()
-
-    def _set_ok_mute(self, held: bool) -> None:
-        """Mute gyro click-shake while OK is pressed and for OK_JITTER_MUTE_SECONDS after release."""
-        with self.state_lock:
-            if held:
-                self._ok_mute_count += 1
-                self._ignore_swing_until = time.monotonic() + OK_JITTER_MUTE_SECONDS
-            else:
-                self._ok_mute_count = max(0, self._ok_mute_count - 1)
-                self._ignore_swing_until = time.monotonic() + OK_JITTER_MUTE_SECONDS
-
     def _handle_mouse_click(self, btn_name: str, pressed: bool) -> None:
-        """Process a normalized mouse click event from hook filter or callback."""
-        source_id = f"mouse:{btn_name}"
-        if btn_name == "left":
-            with self.state_lock:
-                ok_action = self.config.ok_action
-                is_active = self.active
-
-            if ok_action == "A":
-                if pressed and not is_active:
-                    return
-                self._set_ok_mute(pressed)
-                self._set_source_target_held(source_id, "A", pressed)
-                if pressed:
-                    self._emit_log("[BUTTON] A (OK / Run)")
-                return
-
-            # Legacy mode: tap=A, hold+flick=ok_hold_modifier
-            should_tap_a = False
-            with self.state_lock:
-                if pressed:
-                    if not self.active:
-                        return
-                    self._ignore_swing_until = time.monotonic() + 0.045
-                    self.left_button_down = True
-                    self.left_press_time = time.monotonic()
-                    self.swing_during_hold = False
-                else:
-                    was_down = self.left_button_down
-                    self.left_button_down = False
-                    self._ignore_swing_until = time.monotonic() + 0.060
-                    held_for = time.monotonic() - self.left_press_time
-                    if (
-                        was_down
-                        and self.active
-                        and not self.swing_during_hold
-                        and held_for <= QUICK_TAP_MAX_SECONDS
-                    ):
-                        should_tap_a = True
-
-            if should_tap_a:
-                threading.Thread(
-                    target=self._tap_xbox_button,
-                    args=("A", "OK quick tap"),
-                    daemon=True,
-                ).start()
+        """Process a mapped mouse button event (whole Wheel left/middle stay unmapped)."""
+        if btn_name in ("left", "middle"):
             return
-
         target = self.config.mouse_button_map.get(btn_name)
         if not target:
             return
@@ -1435,7 +1422,7 @@ class Cricket26BatController:
             is_active = self.active
         if pressed and not is_active:
             return
-        self._set_source_target_held(source_id, target, pressed)
+        self._set_source_target_held(f"mouse:{btn_name}", target, pressed)
         if pressed:
             self._emit_log(f"[BUTTON] {target} (mouse:{btn_name})")
 
@@ -1452,7 +1439,7 @@ class Cricket26BatController:
                     self.f8_down = False
             return
 
-        if key_name in self.config.unmapped_keys:
+        if key_name in self.config.unmapped_keys or key_name == "enter":
             return
 
         source_id = f"key:{key_name}"
@@ -1469,9 +1456,6 @@ class Cricket26BatController:
                 if shot_mode:
                     self.selected_shot_mode = shot_mode
 
-            if button_target == "A":
-                self._set_ok_mute(True)
-
             if shot_mode:
                 self._emit_log(f"[SHOT MODE] {SHOT_MODE_LABELS[shot_mode]} (key:{key_name})")
                 self._notify_state()
@@ -1485,27 +1469,21 @@ class Cricket26BatController:
             if not was_pressed:
                 return
             button_target = self.config.key_button_map.get(key_name)
-            if button_target == "A":
-                self._set_ok_mute(False)
             if button_target:
                 self._set_source_target_held(source_id, button_target, False)
 
     # Low-level hook filters + pynput callbacks (mutually exclusive per event)
     def _mouse_event_filter(self, msg: int, data) -> bool:
         btn_map = {
-            _WM_LBUTTONDOWN: ("left", True),
-            _WM_LBUTTONUP: ("left", False),
             _WM_RBUTTONDOWN: ("right", True),
             _WM_RBUTTONUP: ("right", False),
-            _WM_MBUTTONDOWN: ("middle", True),
-            _WM_MBUTTONUP: ("middle", False),
         }
         info = btn_map.get(msg)
         if info is None:
             return True
 
         btn_name, pressed = info
-        if btn_name != "left" and btn_name not in self.config.mouse_button_map:
+        if btn_name not in self.config.mouse_button_map:
             return True
 
         if not pressed:
@@ -1540,7 +1518,7 @@ class Cricket26BatController:
         vk = int(data.vkCode)
         scan_code = int(data.scanCode)
         key_name = _resolve_vk_key_name(vk, scan_code)
-        if not key_name or key_name in self.config.unmapped_keys or key_name == "f8":
+        if not key_name or key_name in self.config.unmapped_keys or key_name in ("f8", "enter"):
             return True
 
         if not pressed:
@@ -1701,7 +1679,7 @@ class Cricket26BatController:
     def _print_banner(self) -> None:
         cfg = self.config
         shot_keys = ", ".join(f"{k}={v}" for k, v in cfg.shot_mode_keys.items())
-        mouse_keys = ", ".join(f"{k}={v}" for k, v in cfg.mouse_button_map.items())
+        mouse_keys = ", ".join(f"{k}={v}" for k, v in cfg.mouse_button_map.items()) or "none"
         unmapped = ", ".join(sorted(cfg.unmapped_keys)) or "none"
 
         self._emit_log("=" * 68)
@@ -1709,19 +1687,19 @@ class Cricket26BatController:
         self._emit_log("=" * 68)
         self._emit_log(
             f"Config: preset={cfg.resolution_preset} | threshold={cfg.swing_threshold:.0f} | "
-            f"hold={cfg.hold_time:.2f}s | cooldown={cfg.cooldown:.2f}s | poll={cfg.poll_hz:.0f} Hz"
+            f"hold={cfg.hold_time:.2f}s | cooldown={cfg.cooldown:.2f}s | grip={cfg.bat_orientation}"
         )
         self._emit_log(
-            f"        ok_action={cfg.ok_action} | auto_power_loft={cfg.auto_power_loft} "
-            f"(x{cfg.power_loft_multiplier:.1f}) | suppress_game_inputs={cfg.suppress_game_inputs}"
+            f"        fwd={cfg.bat_forward_vec} | right={cfg.bat_right_vec} | "
+            f"auto_loft={cfg.auto_power_loft} (x{cfg.power_loft_multiplier:.1f})"
         )
         self._emit_log("-" * 68)
-        self._emit_log("Controls (Left Stick footwork & " + unmapped.upper() + " UNMAPPED):")
-        self._emit_log("  Swing Remote       -> Right Stick direction (hard swing = Auto-Loft LT)")
-        self._emit_log(f"  Shot Styles (1-5)  -> {shot_keys}")
-        self._emit_log(f"  OK (Click / Enter) -> Xbox A (Run / Confirm) | Mouse: {mouse_keys}")
-        self._emit_log("  Remote 6-0 / Arrows-> X, Y, L3, Start, Back, D-Pad")
-        self._emit_log("  F8                 -> Pause / Resume | Ctrl+C -> Exit")
+        self._emit_log(f"Controls (Left Stick, Whole Wheel, & {unmapped.upper()} UNMAPPED):")
+        self._emit_log("  Bat Swing (Top=Face)-> Right Stick direction (hard swing = Auto-Loft LT)")
+        self._emit_log("  Middle 4 Buttons    -> Up=Y (Dive) | Down=A (Run) | Left=X | Right=B")
+        self._emit_log(f"  Shot Styles (1-5)   -> {shot_keys}")
+        self._emit_log(f"  Remote 6-0          -> 6=R3, 7=D-Up, 8=L3, 9=Start, 0=Back | Mouse: {mouse_keys}")
+        self._emit_log("  F8                  -> Pause / Resume | Ctrl+C -> Exit")
         self._emit_log("=" * 68)
         self._emit_log(f"[STATUS] ACTIVE | Shot mode: {SHOT_MODE_LABELS[self.selected_shot_mode]}")
 
@@ -1757,12 +1735,13 @@ class Cricket26BatController:
 
         integrating = False
         int_start_perf = 0.0
+        int_confirm_end = 0.0
+        int_init_speed = 0.0
         int_dx = 0.0
         int_dy = 0.0
         int_peak_speed = 0.0
         pre_commit_mod = "NONE"
         pre_commit_perf = 0.0
-        was_muted = False
 
         try:
             with _HighResTimer(1):
@@ -1772,7 +1751,7 @@ class Cricket26BatController:
                     poll_interval = min(1.0 / cfg.poll_hz, 0.015)
 
                     if integrating:
-                        rem = SWING_CONFIRM_SECONDS - (time.perf_counter() - int_start_perf)
+                        rem = int_confirm_end - time.perf_counter()
                         if rem > 0.0:
                             self.motion_source.wait_motion(timeout=min(rem, poll_interval))
                     else:
@@ -1806,22 +1785,16 @@ class Cricket26BatController:
                             self.reset_pos_requested = False
                             continue
                         is_active = self.active
-                        muted_now = (self._ok_mute_count > 0) or (now_mono < self._ignore_swing_until)
 
                     samples = self.motion_source.drain_samples(fallback_pos, now_perf)
 
-                    if not is_active or muted_now:
+                    if not is_active:
                         window.clear()
                         integrating = False
                         if pre_commit_mod != "NONE":
                             pre_commit_mod = "NONE"
                             self._clear_pre_commit_modifier()
-                        was_muted = True
                         continue
-
-                    if was_muted:
-                        was_muted = False
-                        window.clear()
 
                     for sample in samples:
                         window.append(sample)
@@ -1831,13 +1804,29 @@ class Cricket26BatController:
                     best_idx, speed = find_peak_window_burst(window, now_perf, poll_interval)
 
                     if integrating:
-                        for _, sdx, sdy in samples:
-                            if (sdx * int_dx + sdy * int_dy) > 0.0:
-                                int_dx += sdx
-                                int_dy += sdy
+                        # Guard against initial backlift: if stronger forward burst arrives, switch onto it
+                        opp_dx, opp_dy = extract_surge_vector(list(window)[best_idx:])
+                        opp_mag = math.hypot(opp_dx, opp_dy)
+                        if (
+                            opp_mag >= MIN_NET_SWING_MAG
+                            and (opp_dx * int_dx + opp_dy * int_dy) < 0.0
+                            and speed >= max(cfg.swing_threshold, int_init_speed * 1.10)
+                        ):
+                            int_dx = opp_dx
+                            int_dy = opp_dy
+                            int_init_speed = speed
+                            int_confirm_end = min(
+                                int_start_perf + SWING_CONFIRM_MAX_SECONDS,
+                                now_perf + 0.010,
+                            )
+                        else:
+                            for _, sdx, sdy in samples:
+                                if (sdx * int_dx + sdy * int_dy) > 0.0:
+                                    int_dx += sdx
+                                    int_dy += sdy
                         if speed > int_peak_speed:
                             int_peak_speed = speed
-                        if (now_perf - int_start_perf) < SWING_CONFIRM_SECONDS:
+                        if now_perf < int_confirm_end:
                             continue
 
                         integrating = False
@@ -1849,8 +1838,16 @@ class Cricket26BatController:
                             window.clear()
                             continue
 
-                        stick_x = clamp_unit(int_dx / net_mag)
-                        stick_y = clamp_unit(-int_dy / net_mag)
+                        stick_x, stick_y = project_bat_stick(
+                            int_dx, int_dy, cfg.bat_forward_vec, cfg.bat_right_vec
+                        )
+                        if stick_x == 0.0 and stick_y == 0.0:
+                            if pre_commit_mod != "NONE":
+                                pre_commit_mod = "NONE"
+                                self._clear_pre_commit_modifier()
+                            window.clear()
+                            continue
+
                         peak_used = max(int_peak_speed, speed)
 
                         with self.state_lock:
@@ -1862,10 +1859,6 @@ class Cricket26BatController:
                             if self.selected_shot_mode != "NONE":
                                 shot_modifier = self.selected_shot_mode
                                 reason = ""
-                            elif cfg.ok_action == "tap_A_hold_loft" and self.left_button_down:
-                                shot_modifier = cfg.ok_hold_modifier
-                                self.swing_during_hold = True
-                                reason = "OK hold"
                             elif (
                                 cfg.auto_power_loft
                                 and peak_used >= (cfg.swing_threshold * cfg.power_loft_multiplier)
@@ -1912,8 +1905,6 @@ class Cricket26BatController:
                             continue
                         if self.selected_shot_mode != "NONE":
                             pre_commit_mod = self.selected_shot_mode
-                        elif cfg.ok_action == "tap_A_hold_loft" and self.left_button_down:
-                            pre_commit_mod = cfg.ok_hold_modifier
                         else:
                             pre_commit_mod = "NONE"
 
@@ -1923,6 +1914,8 @@ class Cricket26BatController:
 
                     integrating = True
                     int_start_perf = now_perf
+                    int_confirm_end = now_perf + SWING_CONFIRM_SECONDS
+                    int_init_speed = speed
                     int_dx = surge_dx
                     int_dy = surge_dy
                     int_peak_speed = speed
@@ -2051,6 +2044,183 @@ def measure_flicks(
     return flick_peaks, raw_speeds, cancelled
 
 
+def capture_single_bat_swing(
+    poll_hz: float,
+    step_prompt: str,
+    min_speed: float = 24.0,
+    timeout: float = 8.0,
+    settle_sec: float = 0.55,
+    stop_event: threading.Event | None = None,
+    on_log: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+) -> tuple[Tuple[float, float] | None, float, bool]:
+    """Capture one bat swing burst `(raw_vec, peak_speed, cancelled)` in actual grip."""
+    emit = on_log if on_log is not None else print
+    emit(step_prompt)
+
+    mouse_ctrl = mouse.Controller()
+    motion_source = RawMouseMotionSource()
+    motion_source.start()
+
+    poll_interval = min(1.0 / poll_hz, 0.015)
+    window: collections.deque[tuple[float, float, float]] = collections.deque()
+
+    best_vec: Tuple[float, float] | None = None
+    best_speed = 0.0
+    trig_at: float | None = None
+    cancelled = False
+
+    try:
+        with _HighResTimer(1):
+            settle_end = time.monotonic() + settle_sec
+            while time.monotonic() < settle_end:
+                if stop_event is not None and stop_event.is_set():
+                    return None, 0.0, True
+                time.sleep(0.02)
+
+            motion_source.reset(mouse_ctrl.position)
+            start_mono = time.monotonic()
+
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+
+                now_mono = time.monotonic()
+                elapsed = now_mono - start_mono
+                if elapsed >= timeout:
+                    break
+                if trig_at is not None and (now_mono - trig_at) >= 0.16:
+                    break
+
+                if on_progress is not None and trig_at is None:
+                    on_progress(min(1.0, elapsed / timeout))
+
+                motion_source.wait_motion(timeout=poll_interval)
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+
+                now_mono = time.monotonic()
+                now_perf = time.perf_counter()
+                samples = motion_source.drain_samples(mouse_ctrl.position, now_perf)
+                for sample in samples:
+                    window.append(sample)
+                while window and (now_perf - window[0][0]) > SWING_WINDOW_SECONDS:
+                    window.popleft()
+
+                best_idx, speed = find_peak_window_burst(window, now_perf, poll_interval)
+                if speed >= min_speed:
+                    if trig_at is None:
+                        trig_at = now_mono
+                    if speed > best_speed:
+                        vx, vy = extract_surge_vector(list(window)[best_idx:])
+                        if math.hypot(vx, vy) > 1.0:
+                            best_speed = speed
+                            best_vec = (vx, vy)
+    except KeyboardInterrupt:
+        cancelled = True
+    finally:
+        motion_source.stop()
+
+    return best_vec, best_speed, cancelled
+
+
+def calibrate_bat_direction(
+    poll_hz: float,
+    stop_event: threading.Event | None = None,
+    on_log: Callable[[str], None] | None = None,
+    on_stage: Callable[[str, float], None] | None = None,
+) -> tuple[Tuple[float, float] | None, Tuple[float, float] | None, int | None, bool]:
+    """Run 2-swing Straight Drive + Off-Side Cut calibration and return orthonormal axes."""
+    emit = on_log if on_log is not None else print
+
+    if on_stage:
+        on_stage("Step 1/2: Swing a STRAIGHT DRIVE in your bat grip...", 0.05)
+    fwd_vec, fwd_speed, cancelled = capture_single_bat_swing(
+        poll_hz=poll_hz,
+        step_prompt="[BAT CAL 1/2] Hold remote as a bat (tip down, buttons = bat face). Swing ONE STRAIGHT DRIVE now...",
+        stop_event=stop_event,
+        on_log=emit,
+        on_progress=(lambda p: on_stage("Step 1/2: Swing a STRAIGHT DRIVE...", 0.05 + 0.40 * p))
+        if on_stage
+        else None,
+    )
+    if cancelled or fwd_vec is None:
+        return None, None, None, cancelled
+
+    emit(f"[BAT CAL 1/2] Straight Drive locked: raw=({fwd_vec[0]:+.1f}, {fwd_vec[1]:+.1f}) speed={fwd_speed:.1f}")
+    if on_stage:
+        on_stage("Hold steady 1s before Step 2 (Off-Side Cut)...", 0.50)
+
+    pause_end = time.monotonic() + 1.1
+    while time.monotonic() < pause_end:
+        if stop_event is not None and stop_event.is_set():
+            return None, None, None, True
+        time.sleep(0.03)
+
+    if on_stage:
+        on_stage("Step 2/2: Swing a SQUARE CUT / OFF-SIDE shot (to your right)...", 0.55)
+    right_vec, right_speed, cancelled = capture_single_bat_swing(
+        poll_hz=poll_hz,
+        step_prompt="[BAT CAL 2/2] Now swing ONE SQUARE CUT / OFF-SIDE shot (to your right)...",
+        stop_event=stop_event,
+        on_log=emit,
+        on_progress=(lambda p: on_stage("Step 2/2: Swing OFF-SIDE / SQUARE CUT...", 0.55 + 0.40 * p))
+        if on_stage
+        else None,
+    )
+    if cancelled or right_vec is None:
+        return None, None, None, cancelled
+
+    emit(f"[BAT CAL 2/2] Off-Side Cut locked: raw=({right_vec[0]:+.1f}, {right_vec[1]:+.1f}) speed={right_speed:.1f}")
+    norm_fwd, norm_right = build_bat_basis_from_swings(fwd_vec, right_vec)
+    avg_peak = (fwd_speed + right_speed) * 0.5
+    suggested_thresh = max(MIN_CALIBRATED_THRESHOLD, round(avg_peak * CALIBRATION_TARGET_RATIO))
+    if on_stage:
+        on_stage("Bat direction calibration complete!", 1.0)
+    return norm_fwd, norm_right, suggested_thresh, False
+
+
+def run_bat_calibration(config: BatConfig, config_path: Path) -> int:
+    """CLI flow for 2-swing Bat Direction & Orientation calibration."""
+    print("=" * 64)
+    print("Cricket 26 Bat Grip Orientation Calibration (2 Swings)")
+    print("=" * 64)
+    try:
+        norm_fwd, norm_right, suggested, cancelled = calibrate_bat_direction(config.poll_hz)
+    except Exception as exc:
+        print(f"[BAT CAL ERROR] {exc}")
+        return 1
+
+    if cancelled or norm_fwd is None or norm_right is None:
+        print("[BAT CAL] Could not capture both swings (cancelled or no swing detected).")
+        return 0
+
+    print("-" * 64)
+    print(f"Calibrated bat axes -> forward={norm_fwd}, right={norm_right}")
+    print(f"Suggested speed threshold: {suggested} (current: {config.swing_threshold:.0f})")
+    try:
+        answer = input(f"Save bat direction & threshold={suggested} to {config_path.name}? [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\n[BAT CAL] Cancelled.")
+        return 0
+
+    if answer.strip().lower() in ("y", "yes"):
+        save_config_fields(
+            config_path,
+            {
+                "bat_orientation": "custom",
+                "bat_forward_vec": [norm_fwd[0], norm_fwd[1]],
+                "bat_right_vec": [norm_right[0], norm_right[1]],
+                "swing_threshold": int(suggested),
+                "resolution_preset": "custom",
+            },
+        )
+        print(f"[SAVED] Updated bat direction in {config_path}")
+    return 0
+
+
 def run_calibration(
     config: BatConfig,
     config_path: Path,
@@ -2159,6 +2329,11 @@ def parse_args() -> argparse.Namespace:
         help="Measure swing speeds for 10s without pressing buttons and suggest swing_threshold.",
     )
     parser.add_argument(
+        "--calibrate-bat",
+        action="store_true",
+        help="Run 2-swing guided calibration (Straight Drive + Off Cut) for your bat grip.",
+    )
+    parser.add_argument(
         "--inspect",
         action="store_true",
         help="Print detected mouse and keyboard key names without touching the gamepad.",
@@ -2184,6 +2359,8 @@ def main() -> int:
 
     if args.calibrate:
         return run_calibration(config=config, config_path=args.config)
+    if args.calibrate_bat:
+        return run_bat_calibration(config=config, config_path=args.config)
 
     try:
         import vgamepad as vg

@@ -46,18 +46,9 @@ SHOT_TILES = (
     ("LT+RB", "Click", "Chip", "Loft infield (LT+RB)"),
 )
 
-FRIENDLY_OK_ACTION_OPTIONS = [
-    ("A", "Instant Run / Confirm (Xbox A) - Recommended"),
-    ("tap_A_hold_loft", "Tap = Run (A), Hold + Swing = Lofted"),
-]
-
-FRIENDLY_OK_MODS = [
-    ("LT", "Lofted / Aggressive (LT)"),
-    ("RT", "Defensive (RT)"),
-    ("LB", "Unorthodox (LB)"),
-    ("RB", "Precision (RB)"),
-    ("LT+RB", "Chip Shot (LT+RB)"),
-]
+FRIENDLY_ORIENTATION_OPTIONS: list[tuple[str, str]] = [
+    (code, label) for code, (label, _, _) in cb.BAT_ORIENTATION_PRESETS.items()
+] + [("custom", "Custom (2-Swing Calibrated)")]
 
 PRIMARY_BADGES = (
     ("A", "A  Run"),
@@ -607,17 +598,22 @@ class Cricket26BatGUI:
         tools_row.pack(fill="x", pady=(12, 0))
 
         self.btn_calibrate = self._btn(
-            tools_row, "Calibrate Flick (10s)", self._toggle_calibration, ACCENT_BLUE, padx=12, pady=6
+            tools_row, "Calibrate Speed (10s)", self._toggle_calibration, ACCENT_BLUE, padx=10, pady=6
         )
         self.btn_calibrate.pack(side="left", padx=(0, 6))
 
+        self.btn_calibrate_bat = self._btn(
+            tools_row, "Calibrate Bat Grip (2 Swings)", self._toggle_bat_calibration, ACCENT_GREEN, padx=10, pady=6
+        )
+        self.btn_calibrate_bat.pack(side="left", padx=(0, 6))
+
         self.btn_inspect = self._btn(
-            tools_row, "Test Remote Buttons", self._toggle_inspect, ACCENT_PURPLE, padx=12, pady=6
+            tools_row, "Test Buttons", self._toggle_inspect, ACCENT_PURPLE, padx=10, pady=6
         )
         self.btn_inspect.pack(side="left", padx=(0, 6))
 
         self.btn_joy = self._btn(
-            tools_row, "Check in joy.cpl", self._open_joy_cpl, BG_SURFACE, padx=12, pady=6
+            tools_row, "joy.cpl", self._open_joy_cpl, BG_SURFACE, padx=10, pady=6
         )
         self.btn_joy.pack(side="left")
 
@@ -689,8 +685,7 @@ class Cricket26BatGUI:
         self.var_hold_time = tk.StringVar()
         self.var_cooldown = tk.StringVar()
         self.var_poll_hz = tk.StringVar()
-        self.var_ok_action = tk.StringVar()
-        self.var_ok_mod = tk.StringVar()
+        self.var_orient = tk.StringVar()
         self.var_auto_loft = tk.BooleanVar(value=True)
         self.var_loft_mult = tk.StringVar()
         self.var_suppress = tk.BooleanVar(value=True)
@@ -789,27 +784,37 @@ class Cricket26BatGUI:
             pady=5,
         ).pack(side="left")
 
-        # Behavior Dropdown
+        # Bat Orientation / Grip Setup
         beh_row = tk.Frame(card, bg=BG_CARD)
         beh_row.pack(fill="x", pady=(0, 12))
 
-        col_ok_act = tk.Frame(beh_row, bg=BG_CARD)
-        col_ok_act.pack(side="left", fill="x", expand=True)
+        col_orient = tk.Frame(beh_row, bg=BG_CARD)
+        col_orient.pack(side="left", fill="x", expand=True)
         tk.Label(
-            col_ok_act,
-            text="OK Button Behavior (Left Click & Enter)",
+            col_orient,
+            text="Bat Grip Axis Orientation (Button Side = Bat Face)",
             bg=BG_CARD,
             fg=TEXT_PRIMARY,
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w", pady=(0, 4))
+        orient_combo_row = tk.Frame(col_orient, bg=BG_CARD)
+        orient_combo_row.pack(fill="x")
         ttk.Combobox(
-            col_ok_act,
-            textvariable=self.var_ok_action,
-            values=[label for _, label in FRIENDLY_OK_ACTION_OPTIONS],
+            orient_combo_row,
+            textvariable=self.var_orient,
+            values=[label for _, label in FRIENDLY_ORIENTATION_OPTIONS],
             state="readonly",
             style="Clean.TCombobox",
-            width=40,
-        ).pack(anchor="w")
+            width=42,
+        ).pack(side="left")
+        self._btn(
+            orient_combo_row,
+            "2-Swing Bat Calibrate",
+            self._start_bat_cal_from_settings,
+            ACCENT_GREEN,
+            padx=12,
+            pady=4,
+        ).pack(side="left", padx=(10, 0))
 
         # MetaShot Smart Bat Options
         meta_row = tk.Frame(card, bg=BG_CARD)
@@ -856,10 +861,10 @@ class Cricket26BatGUI:
             font=("Segoe UI", 9, "bold"),
         ).pack(side="left")
 
-        # Advanced Timing + Legacy Hold Modifier Row
+        # Advanced Timing Row
         tk.Label(
             card,
-            text="Shot Timing & Modifier",
+            text="Shot Timing",
             bg=BG_CARD,
             fg=TEXT_PRIMARY,
             font=("Segoe UI", 10, "bold"),
@@ -887,25 +892,6 @@ class Cricket26BatGUI:
                 relief="flat",
                 font=("Segoe UI", 10),
             ).pack(anchor="w", pady=(3, 0), ipady=4)
-
-        ok_mod_box = tk.Frame(timing_row, bg=BG_CARD)
-        ok_mod_box.pack(side="left", padx=(6, 0))
-        tk.Label(
-            ok_mod_box,
-            text="Hold-OK Modifier (if Tap/Hold mode)",
-            bg=BG_CARD,
-            fg=TEXT_MUTED,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w")
-        self.combo_ok_mod = ttk.Combobox(
-            ok_mod_box,
-            textvariable=self.var_ok_mod,
-            values=[label for _, label in FRIENDLY_OK_MODS],
-            state="readonly",
-            style="Clean.TCombobox",
-            width=26,
-        )
-        self.combo_ok_mod.pack(anchor="w", pady=(3, 0))
 
         # Save Row
         save_row = tk.Frame(card, bg=BG_CARD)
@@ -953,8 +939,13 @@ class Cricket26BatGUI:
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="w", pady=(0, 10))
 
+        orient_label = next(
+            (lbl for code, lbl in FRIENDLY_ORIENTATION_OPTIONS if code == cfg.bat_orientation),
+            cfg.bat_orientation,
+        )
         left_items = [
-            ("Swing Remote", "Play shot in swing direction (Right Stick)"),
+            ("Swing Bat Remote", "Right Stick shot (Top/button side = bat face)"),
+            ("Bat Grip Axes", orient_label),
             (
                 "Hard Power Swing",
                 f"Auto-Loft (LT) when speed >= {cfg.power_loft_multiplier:.1f}x threshold"
@@ -984,28 +975,25 @@ class Cricket26BatGUI:
 
         tk.Label(
             self.guide_right,
-            text="Running, Menus & Excluded Inputs",
+            text="Middle 4 ABXY Ring & Extras",
             bg=BG_CARD,
             fg=TEXT_PRIMARY,
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="w", pady=(0, 10))
 
-        ok_desc = (
-            "Xbox A — Run / Confirm (Instant on Left Click & Enter)"
-            if cfg.ok_action == "A"
-            else f"Tap = Xbox A | Hold + Swing = {cb.SHOT_MODE_LABELS[cfg.ok_hold_modifier]}"
-        )
         right_items = [
-            ("OK (Click / Enter)", ok_desc),
+            ("Top Ring (Up)", "Xbox Y — Dive"),
+            ("Bottom Ring (Down)", "Xbox A — Run / Confirm"),
+            ("Left Ring (Left)", "Xbox X — Queue Run"),
+            ("Right Ring (Right)", "Xbox B — Cancel Run / Back"),
         ]
+        for key, target in cfg.key_button_map.items():
+            if key in ("up", "down", "left", "right"):
+                continue
+            right_items.append((f"Remote '{key.upper()}'", f"Xbox {target}"))
         for mbtn, target in cfg.mouse_button_map.items():
             label = "Yellow / Right Click" if mbtn == "right" else f"Mouse {mbtn.title()}"
             right_items.append((label, f"Xbox {target}"))
-        for key, target in cfg.key_button_map.items():
-            if key in ("up", "down", "left", "right", "enter"):
-                continue
-            right_items.append((f"Remote '{key.upper()}'", f"Xbox {target}"))
-        right_items.append(("Remote Arrow Ring", "Xbox D-Pad (Up / Down / Left / Right)"))
         right_items.append(("F8 / Pause Button", "Pause or Resume controller"))
 
         for key_txt, desc_txt in right_items:
@@ -1029,7 +1017,7 @@ class Cricket26BatGUI:
         unmapped = ", ".join(sorted(k.upper() for k in cfg.unmapped_keys))
         tk.Label(
             excl,
-            text=f"Kept Unmapped: Left Stick (foot movement), {unmapped}, WASD, F-keys",
+            text=f"Unmapped: Whole Wheel (Click/Scroll/Enter), Left Stick, {unmapped}, WASD",
             bg="#2b1d1d",
             fg="#fca5a5",
             font=("Segoe UI", 8, "bold"),
@@ -1039,7 +1027,7 @@ class Cricket26BatGUI:
         tip.pack(fill="x", pady=(6, 0))
         tk.Label(
             tip,
-            text="Moonlight Tip: Disable 'Optimize mouse for remote desktop / Absolute mouse' in Moonlight TV settings for unlimited 360-degree gyro motion with zero screen-edge stops.",
+            text="Bat Tip: Use 'Calibrate Bat Grip (2 Swings)' while holding the remote hanging down like a bat, and disable 'Optimize mouse for remote desktop / Absolute mouse' in Moonlight TV.",
             bg="#172554",
             fg="#bfdbfe",
             font=("Segoe UI", 8),
@@ -1104,32 +1092,22 @@ class Cricket26BatGUI:
             self.var_loft_mult.set(str(cfg.power_loft_multiplier))
             self.var_suppress.set(cfg.suppress_game_inputs)
 
-            ok_act_label = next(
-                (lbl for code, lbl in FRIENDLY_OK_ACTION_OPTIONS if code == cfg.ok_action),
-                FRIENDLY_OK_ACTION_OPTIONS[0][1],
+            orient_label = next(
+                (lbl for code, lbl in FRIENDLY_ORIENTATION_OPTIONS if code == cfg.bat_orientation),
+                FRIENDLY_ORIENTATION_OPTIONS[0][1],
             )
-            self.var_ok_action.set(ok_act_label)
-
-            ok_label = next(
-                (lbl for code, lbl in FRIENDLY_OK_MODS if code == cfg.ok_hold_modifier),
-                FRIENDLY_OK_MODS[0][1],
-            )
-            self.var_ok_mod.set(ok_label)
+            self.var_orient.set(orient_label)
         finally:
             self.root.after_idle(lambda: setattr(self, "_syncing_form", False))
 
     def _save_settings(self) -> None:
-        ok_act_raw = self.var_ok_action.get().strip()
-        ok_action = next(
-            (c for c, l in FRIENDLY_OK_ACTION_OPTIONS if l == ok_act_raw), ok_act_raw
+        orient_raw = self.var_orient.get().strip()
+        orient_code = next(
+            (c for c, l in FRIENDLY_ORIENTATION_OPTIONS if l == orient_raw), "standard"
         )
-
-        ok_raw = self.var_ok_mod.get().strip()
-        ok_code = next((c for c, l in FRIENDLY_OK_MODS if l == ok_raw), ok_raw.upper())
 
         try:
             thresh_val = float(self.var_threshold.get().strip())
-            preset_val = self.var_preset.get().strip().lower()
             if thresh_val == cb.RESOLUTION_THRESHOLDS["1080p"]:
                 preset_val = "1080p"
             elif thresh_val == cb.RESOLUTION_THRESHOLDS["4k"]:
@@ -1137,14 +1115,21 @@ class Cricket26BatGUI:
             else:
                 preset_val = "custom"
 
+            if orient_code in cb.BAT_ORIENTATION_PRESETS:
+                _, fwd_vec, right_vec = cb.BAT_ORIENTATION_PRESETS[orient_code]
+            else:
+                fwd_vec = self.config.bat_forward_vec
+                right_vec = self.config.bat_right_vec
+
             updates = {
                 "resolution_preset": preset_val,
                 "swing_threshold": thresh_val,
                 "hold_time": float(self.var_hold_time.get().strip()),
                 "cooldown": float(self.var_cooldown.get().strip()),
                 "poll_hz": float(self.var_poll_hz.get().strip()),
-                "ok_action": ok_action,
-                "ok_hold_modifier": ok_code,
+                "bat_orientation": orient_code,
+                "bat_forward_vec": [fwd_vec[0], fwd_vec[1]],
+                "bat_right_vec": [right_vec[0], right_vec[1]],
                 "auto_power_loft": bool(self.var_auto_loft.get()),
                 "power_loft_multiplier": float(self.var_loft_mult.get().strip()),
                 "suppress_game_inputs": bool(self.var_suppress.get()),
@@ -1383,6 +1368,7 @@ class Cricket26BatGUI:
         self.btn_start_stop.configure(text="Stop Controller", bg=ACCENT_RED)
         self.btn_pause.configure(text="Pause (F8)", state="normal")
         self.btn_calibrate.configure(state="disabled")
+        self.btn_calibrate_bat.configure(state="disabled")
         self.btn_inspect.configure(state="disabled")
         self._set_status_pill("Active", "#14532d", "#4ade80")
 
@@ -1407,6 +1393,7 @@ class Cricket26BatGUI:
         self.btn_start_stop.configure(text="Start Controller", bg=ACCENT_GREEN)
         self.btn_pause.configure(text="Pause (F8)", state="disabled")
         self.btn_calibrate.configure(state="normal")
+        self.btn_calibrate_bat.configure(state="normal")
         self.btn_inspect.configure(state="normal")
         self._set_status_pill("Stopped", "#334155", "#94a3b8")
         self._apply_snapshot(
@@ -1447,6 +1434,17 @@ class Cricket26BatGUI:
             return
         self._toggle_calibration()
 
+    def _start_bat_cal_from_settings(self) -> None:
+        self._show_view("play")
+        if self.controller_thread is not None and self.controller_thread.is_alive():
+            messagebox.showinfo(
+                "Stop Controller First",
+                "Stop the controller before calibrating bat grip direction.",
+                parent=self.root,
+            )
+            return
+        self._toggle_bat_calibration()
+
     def _toggle_calibration(self) -> None:
         if self.cal_thread is not None and self.cal_thread.is_alive():
             if self.cal_stop is not None:
@@ -1459,11 +1457,12 @@ class Cricket26BatGUI:
         self.cal_stop = threading.Event()
         self.cal_progress_var.set(0.0)
         self.btn_calibrate.configure(text="Cancel Calibrate", bg=ACCENT_RED)
+        self.btn_calibrate_bat.configure(state="disabled")
         self.btn_start_stop.configure(state="disabled")
         self.btn_inspect.configure(state="disabled")
         self._set_status_pill("Calibrating", "#1e3a8a", "#60a5fa")
         self._append_log(
-            f"[CALIBRATE] Flick your remote 5–10 times over {cb.CALIBRATION_DURATION_SECONDS:.0f}s..."
+            f"[CALIBRATE] Swing your remote bat 5–10 times over {cb.CALIBRATION_DURATION_SECONDS:.0f}s..."
         )
 
         poll_hz = self.config.poll_hz
@@ -1486,7 +1485,8 @@ class Cricket26BatGUI:
         peaks, raw, cancelled = payload
         self.cal_thread = None
         self.cal_stop = None
-        self.btn_calibrate.configure(text="Calibrate Flick (10s)", bg=ACCENT_BLUE)
+        self.btn_calibrate.configure(text="Calibrate Speed (10s)", bg=ACCENT_BLUE)
+        self.btn_calibrate_bat.configure(state="normal")
         self.btn_start_stop.configure(state="normal")
         self.btn_inspect.configure(state="normal")
         self._set_status_pill("Stopped", "#334155", "#94a3b8")
@@ -1525,6 +1525,91 @@ class Cricket26BatGUI:
             self._populate_settings_form(self.config)
             self._append_log(f"[SAVED] Swing threshold set to {suggested}.")
 
+    def _toggle_bat_calibration(self) -> None:
+        if self.cal_thread is not None and self.cal_thread.is_alive():
+            if self.cal_stop is not None:
+                self.cal_stop.set()
+            return
+
+        if self.inspect_active:
+            self._stop_inspect()
+
+        self.cal_stop = threading.Event()
+        self.cal_progress_var.set(0.0)
+        self.btn_calibrate_bat.configure(text="Cancel Bat Cal", bg=ACCENT_RED)
+        self.btn_calibrate.configure(state="disabled")
+        self.btn_start_stop.configure(state="disabled")
+        self.btn_inspect.configure(state="disabled")
+        self._set_status_pill("Bat Calibrating", "#14532d", "#4ade80")
+        self._append_log(
+            "[BAT CAL] Hold remote hanging down like a bat (button face facing TV)."
+        )
+
+        poll_hz = self.config.poll_hz
+        stop_ev = self.cal_stop
+
+        def worker() -> None:
+            try:
+                fwd, right, thresh, cancelled = cb.calibrate_bat_direction(
+                    poll_hz=poll_hz,
+                    stop_event=stop_ev,
+                    on_log=lambda m: self.ui_queue.put(("log", m)),
+                    on_stage=lambda txt, p: self.ui_queue.put(("bat_cal_stage", (txt, p))),
+                )
+                self.ui_queue.put(("bat_cal_done", (fwd, right, thresh, cancelled, None)))
+            except Exception as err:
+                self.ui_queue.put(("bat_cal_done", (None, None, None, False, str(err))))
+
+        self.cal_thread = threading.Thread(target=worker, daemon=True)
+        self.cal_thread.start()
+
+    def _finish_bat_calibration(self, payload: tuple) -> None:
+        fwd, right, suggested_thresh, cancelled, err_msg = payload
+        self.cal_thread = None
+        self.cal_stop = None
+        self.btn_calibrate_bat.configure(text="Calibrate Bat Grip (2 Swings)", bg=ACCENT_GREEN)
+        self.btn_calibrate.configure(state="normal")
+        self.btn_start_stop.configure(state="normal")
+        self.btn_inspect.configure(state="normal")
+        self._set_status_pill("Stopped", "#334155", "#94a3b8")
+
+        if cancelled:
+            self.cal_progress_var.set(0.0)
+            self.lbl_last_shot.configure(text="Bat grip calibration cancelled.")
+            self._append_log("[BAT CAL] Cancelled.")
+            return
+
+        if err_msg or fwd is None or right is None:
+            msg = err_msg or "Did not detect two clean bat swings. Please swing firmly and try again."
+            self.cal_progress_var.set(0.0)
+            self.lbl_last_shot.configure(text="Waiting for your first flick...")
+            self._append_log(f"[BAT CAL] {msg}")
+            messagebox.showwarning("Bat Calibration Failed", msg, parent=self.root)
+            return
+
+        updates: dict = {
+            "bat_orientation": "custom",
+            "bat_forward_vec": [fwd[0], fwd[1]],
+            "bat_right_vec": [right[0], right[1]],
+        }
+        prompt_msg = (
+            f"Calibrated bat axes for your grip:\n"
+            f"  Straight Drive raw axis: ({fwd[0]:+.2f}, {fwd[1]:+.2f})\n"
+            f"  Off-Side Cut raw axis:   ({right[0]:+.2f}, {right[1]:+.2f})\n\n"
+            f"Also update speed threshold to {suggested_thresh} (currently {self.config.swing_threshold:.0f})?"
+        )
+        if suggested_thresh and messagebox.askyesno(
+            "Save Bat Direction & Speed?", prompt_msg, parent=self.root
+        ):
+            updates["swing_threshold"] = int(suggested_thresh)
+            updates["resolution_preset"] = "custom"
+
+        self.config = cb.save_config_fields(self.config_path, updates)
+        self._populate_settings_form(self.config)
+        self._refresh_guide_view()
+        self.lbl_last_shot.configure(text=f"Calibrated bat grip ({fwd[0]:+.2f}, {fwd[1]:+.2f})")
+        self._append_log("[BAT CAL] Saved custom bat grip direction to config.json.")
+
     def _toggle_inspect(self) -> None:
         if self.inspect_active:
             self._stop_inspect()
@@ -1536,6 +1621,7 @@ class Cricket26BatGUI:
         self.btn_inspect.configure(text="Stop Testing", bg=ACCENT_RED)
         self.btn_start_stop.configure(state="disabled")
         self.btn_calibrate.configure(state="disabled")
+        self.btn_calibrate_bat.configure(state="disabled")
         self._set_status_pill("Testing Keys", "#4c1d95", "#c084fc")
         self._append_log("[TEST] Press any Magic Remote button to see its signal...")
 
@@ -1543,14 +1629,10 @@ class Cricket26BatGUI:
             if pressed:
                 self.ui_queue.put(("log", f"[TEST MOUSE] {button.name}"))
 
-        def on_scroll(_x: int, _y: int, _dx: int, dy: int) -> None:
-            if dy:
-                self.ui_queue.put(("log", f"[TEST WHEEL] {'UP' if dy > 0 else 'DOWN'}"))
-
         def on_press(key: keyboard.Key | keyboard.KeyCode | None) -> None:
             self.ui_queue.put(("log", f"[TEST KEY] {cb.normalize_key(key)!r}"))
 
-        self.inspect_mouse = mouse.Listener(on_click=on_click, on_scroll=on_scroll)
+        self.inspect_mouse = mouse.Listener(on_click=on_click)
         self.inspect_key = keyboard.Listener(on_press=on_press)
         self.inspect_mouse.start()
         self.inspect_key.start()
@@ -1563,9 +1645,10 @@ class Cricket26BatGUI:
         if self.inspect_key is not None:
             self.inspect_key.stop()
             self.inspect_key = None
-        self.btn_inspect.configure(text="Test Remote Buttons", bg=ACCENT_PURPLE)
+        self.btn_inspect.configure(text="Test Buttons", bg=ACCENT_PURPLE)
         self.btn_start_stop.configure(state="normal")
         self.btn_calibrate.configure(state="normal")
+        self.btn_calibrate_bat.configure(state="normal")
         self._set_status_pill("Stopped", "#334155", "#94a3b8")
         self._append_log("[TEST] Stopped.")
 
@@ -1602,6 +1685,12 @@ class Cricket26BatGUI:
                     self.cal_progress_var.set(float(payload))  # type: ignore[arg-type]
                 elif kind == "cal_done":
                     self._finish_calibration(payload)  # type: ignore[arg-type]
+                elif kind == "bat_cal_stage":
+                    msg_txt, prog = payload  # type: ignore[misc]
+                    self.lbl_last_shot.configure(text=str(msg_txt))
+                    self.cal_progress_var.set(float(prog))
+                elif kind == "bat_cal_done":
+                    self._finish_bat_calibration(payload)  # type: ignore[arg-type]
                 elif kind == "stopped":
                     if payload == self._session_id:
                         self._cleanup_controller_refs()

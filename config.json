@@ -4,8 +4,15 @@
   "hold_time": 0.20,
   "cooldown": 0.35,
   "poll_hz": 125,
-  "ok_action": "A",
-  "ok_hold_modifier": "LT",
+  "bat_orientation": "standard",
+  "bat_forward_vec": [
+    0.0,
+    -1.0
+  ],
+  "bat_right_vec": [
+    1.0,
+    0.0
+  ],
   "auto_power_loft": true,
   "power_loft_multiplier": 2.0,
   "suppress_game_inputs": true,
@@ -23,19 +30,17 @@
     "5": "RB"
   },
   "mouse_button_map": {
-    "right": "B",
-    "middle": "R3"
+    "right": "B"
   },
   "key_button_map": {
-    "enter": "A",
-    "6": "X",
-    "7": "Y",
+    "up": "Y",
+    "down": "A",
+    "left": "X",
+    "right": "B",
+    "6": "R3",
+    "7": "DPAD_UP",
     "8": "L3",
     "9": "START",
-    "0": "BACK",
-    "up": "DPAD_UP",
-    "down": "DPAD_DOWN",
-    "left": "DPAD_LEFT",
-    "right": "DPAD_RIGHT"
+    "0": "BACK"
   }
 }
