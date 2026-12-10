@@ -46,6 +46,11 @@ SHOT_TILES = (
     ("LT+RB", "Wheel", "Chip", "Loft infield (LT+RB)"),
 )
 
+FRIENDLY_OK_ACTION_OPTIONS = [
+    ("A", "Instant Run / Confirm (Xbox A) - Recommended"),
+    ("tap_A_hold_loft", "Tap = Run (A), Hold + Swing = Lofted"),
+]
+
 FRIENDLY_OK_MODS = [
     ("LT", "Lofted / Aggressive (LT)"),
     ("RT", "Defensive (RT)"),
@@ -147,6 +152,7 @@ class Cricket26BatGUI:
         self.inspect_key: keyboard.Listener | None = None
         self._closing = False
         self._log_visible = True
+        self._syncing_form = False
 
         self.nav_buttons: dict[str, tk.Button] = {}
         self.views: dict[str, tk.Frame] = {}
@@ -182,9 +188,9 @@ class Cricket26BatGUI:
             raise SystemExit(1) from exc
 
     def _setup_window(self) -> None:
-        self.root.title("Cricket 26 Magic Remote")
-        self.root.geometry("920x690")
-        self.root.minsize(820, 620)
+        self.root.title("Cricket 26 Magic Remote (MetaShot Mode)")
+        self.root.geometry("940x730")
+        self.root.minsize(840, 640)
         self.root.configure(bg=BG_APP)
 
         style = ttk.Style()
@@ -300,7 +306,7 @@ class Cricket26BatGUI:
 
         tk.Label(
             hero_left,
-            text="Air-mouse flicks -> Right Stick shots  •  Foot movement & I/J/K/L untouched",
+            text="MetaShot-style Raw Input gyro  •  Right Stick shots  •  Footwork & I/J/K/L untouched",
             bg=BG_CARD,
             fg=TEXT_MUTED,
             font=("Segoe UI", 9),
@@ -687,8 +693,12 @@ class Cricket26BatGUI:
         self.var_hold_time = tk.StringVar()
         self.var_cooldown = tk.StringVar()
         self.var_poll_hz = tk.StringVar()
+        self.var_ok_action = tk.StringVar()
         self.var_ok_mod = tk.StringVar()
         self.var_scroll = tk.StringVar()
+        self.var_auto_loft = tk.BooleanVar(value=True)
+        self.var_loft_mult = tk.StringVar()
+        self.var_suppress = tk.BooleanVar(value=True)
 
         # Display Resolution Preset Pills
         tk.Label(
@@ -786,26 +796,25 @@ class Cricket26BatGUI:
 
         # Behavior Dropdowns
         beh_row = tk.Frame(card, bg=BG_CARD)
-        beh_row.pack(fill="x", pady=(0, 14))
+        beh_row.pack(fill="x", pady=(0, 12))
 
-        col_ok = tk.Frame(beh_row, bg=BG_CARD)
-        col_ok.pack(side="left", fill="x", expand=True, padx=(0, 14))
+        col_ok_act = tk.Frame(beh_row, bg=BG_CARD)
+        col_ok_act.pack(side="left", fill="x", expand=True, padx=(0, 12))
         tk.Label(
-            col_ok,
-            text="Hold OK Button + Flick Action",
+            col_ok_act,
+            text="OK Button Behavior (Left Click & Enter)",
             bg=BG_CARD,
             fg=TEXT_PRIMARY,
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w", pady=(0, 4))
-        self.combo_ok_mod = ttk.Combobox(
-            col_ok,
-            textvariable=self.var_ok_mod,
-            values=[label for _, label in FRIENDLY_OK_MODS],
+        ttk.Combobox(
+            col_ok_act,
+            textvariable=self.var_ok_action,
+            values=[label for _, label in FRIENDLY_OK_ACTION_OPTIONS],
             state="readonly",
             style="Clean.TCombobox",
-            width=30,
-        )
-        self.combo_ok_mod.pack(anchor="w")
+            width=36,
+        ).pack(anchor="w")
 
         col_scroll = tk.Frame(beh_row, bg=BG_CARD)
         col_scroll.pack(side="left", fill="x", expand=True)
@@ -822,14 +831,59 @@ class Cricket26BatGUI:
             values=[label for _, label in FRIENDLY_SCROLL_OPTIONS],
             state="readonly",
             style="Clean.TCombobox",
-            width=32,
+            width=30,
         )
         self.combo_scroll.pack(anchor="w")
 
-        # Advanced Timing Row
+        # MetaShot Smart Bat Options
+        meta_row = tk.Frame(card, bg=BG_CARD)
+        meta_row.pack(fill="x", pady=(0, 12))
+
+        tk.Checkbutton(
+            meta_row,
+            text="MetaShot Auto-Loft (Hard swings automatically hit Lofted LT)",
+            variable=self.var_auto_loft,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+
+        tk.Label(
+            meta_row, text="Power multiplier:", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9)
+        ).pack(side="left", padx=(14, 6))
+        tk.Entry(
+            meta_row,
+            textvariable=self.var_loft_mult,
+            width=6,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            justify="center",
+        ).pack(side="left", ipady=3)
+
+        sup_row = tk.Frame(card, bg=BG_CARD)
+        sup_row.pack(fill="x", pady=(0, 12))
+        tk.Checkbutton(
+            sup_row,
+            text="Block raw remote clicks/arrows from conflicting with Cricket 26 (Recommended)",
+            variable=self.var_suppress,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+
+        # Advanced Timing + Legacy Hold Modifier Row
         tk.Label(
             card,
-            text="Shot Timing",
+            text="Shot Timing & Modifier",
             bg=BG_CARD,
             fg=TEXT_PRIMARY,
             font=("Segoe UI", 10, "bold"),
@@ -843,20 +897,39 @@ class Cricket26BatGUI:
             ("Poll Rate (Hz)", self.var_poll_hz),
         ):
             box = tk.Frame(timing_row, bg=BG_CARD)
-            box.pack(side="left", padx=(0, 20))
+            box.pack(side="left", padx=(0, 18))
             tk.Label(box, text=label, bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(
                 anchor="w"
             )
             tk.Entry(
                 box,
                 textvariable=var,
-                width=10,
+                width=9,
                 bg=BG_INPUT,
                 fg=TEXT_PRIMARY,
                 insertbackground=TEXT_PRIMARY,
                 relief="flat",
                 font=("Segoe UI", 10),
             ).pack(anchor="w", pady=(3, 0), ipady=4)
+
+        ok_mod_box = tk.Frame(timing_row, bg=BG_CARD)
+        ok_mod_box.pack(side="left", padx=(6, 0))
+        tk.Label(
+            ok_mod_box,
+            text="Hold-OK Modifier (if Tap/Hold mode)",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w")
+        self.combo_ok_mod = ttk.Combobox(
+            ok_mod_box,
+            textvariable=self.var_ok_mod,
+            values=[label for _, label in FRIENDLY_OK_MODS],
+            state="readonly",
+            style="Clean.TCombobox",
+            width=26,
+        )
+        self.combo_ok_mod.pack(anchor="w", pady=(3, 0))
 
         # Save Row
         save_row = tk.Frame(card, bg=BG_CARD)
@@ -905,8 +978,13 @@ class Cricket26BatGUI:
         ).pack(anchor="w", pady=(0, 10))
 
         left_items = [
-            ("Flick Remote", "Play shot in flick direction (Right Stick)"),
-            ("Hold OK + Flick", f"{cb.SHOT_MODE_LABELS[cfg.ok_hold_modifier]} (in Standard mode)"),
+            ("Swing Remote", "Play shot in swing direction (Right Stick)"),
+            (
+                "Hard Power Swing",
+                f"Auto-Loft (LT) when speed >= {cfg.power_loft_multiplier:.1f}x threshold"
+                if cfg.auto_power_loft
+                else "Disabled (always uses selected style)",
+            ),
             (
                 "Scroll Wheel",
                 "Cycle all 6 shot styles (includes LT+RB Chip)"
@@ -941,14 +1019,19 @@ class Cricket26BatGUI:
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="w", pady=(0, 10))
 
+        ok_desc = (
+            "Xbox A — Run / Confirm (Instant on Left Click & Enter)"
+            if cfg.ok_action == "A"
+            else f"Tap = Xbox A | Hold + Swing = {cb.SHOT_MODE_LABELS[cfg.ok_hold_modifier]}"
+        )
         right_items = [
-            ("Quick Tap OK", "Xbox A — Run between wickets / Confirm"),
+            ("OK (Click / Enter)", ok_desc),
         ]
         for mbtn, target in cfg.mouse_button_map.items():
             label = "Yellow / Right Click" if mbtn == "right" else f"Mouse {mbtn.title()}"
             right_items.append((label, f"Xbox {target}"))
         for key, target in cfg.key_button_map.items():
-            if key in ("up", "down", "left", "right"):
+            if key in ("up", "down", "left", "right", "enter"):
                 continue
             right_items.append((f"Remote '{key.upper()}'", f"Xbox {target}"))
         right_items.append(("Remote Arrow Ring", "Xbox D-Pad (Up / Down / Left / Right)"))
@@ -993,6 +1076,8 @@ class Cricket26BatGUI:
         self._choose_preset(self.var_preset.get().strip().lower())
 
     def _on_slider_move(self, value: str) -> None:
+        if self._syncing_form:
+            return
         num = int(float(value))
         self.var_threshold.set(str(num))
         if num == 75:
@@ -1013,33 +1098,55 @@ class Cricket26BatGUI:
                 btn.configure(bg=BG_SURFACE, fg=TEXT_MUTED)
 
     def _populate_settings_form(self, cfg: cb.BatConfig) -> None:
-        self.var_preset.set(cfg.resolution_preset)
-        self._highlight_preset_pills(cfg.resolution_preset)
-        thresh_str = str(
-            int(cfg.swing_threshold) if cfg.swing_threshold.is_integer() else cfg.swing_threshold
-        )
-        self.var_threshold.set(thresh_str)
+        self._syncing_form = True
         try:
-            self.threshold_slider.set(max(25, min(250, round(cfg.swing_threshold))))
-        except Exception:
-            pass
-        self.var_hold_time.set(str(cfg.hold_time))
-        self.var_cooldown.set(str(cfg.cooldown))
-        self.var_poll_hz.set(str(int(cfg.poll_hz) if cfg.poll_hz.is_integer() else cfg.poll_hz))
+            self.var_preset.set(cfg.resolution_preset)
+            self._highlight_preset_pills(cfg.resolution_preset)
+            thresh_str = str(
+                int(cfg.swing_threshold)
+                if cfg.swing_threshold.is_integer()
+                else cfg.swing_threshold
+            )
+            self.var_threshold.set(thresh_str)
+            try:
+                self.threshold_slider.set(max(25, min(250, round(cfg.swing_threshold))))
+            except Exception:
+                pass
+            self.var_hold_time.set(str(cfg.hold_time))
+            self.var_cooldown.set(str(cfg.cooldown))
+            self.var_poll_hz.set(
+                str(int(cfg.poll_hz) if cfg.poll_hz.is_integer() else cfg.poll_hz)
+            )
+            self.var_auto_loft.set(cfg.auto_power_loft)
+            self.var_loft_mult.set(str(cfg.power_loft_multiplier))
+            self.var_suppress.set(cfg.suppress_game_inputs)
 
-        ok_label = next(
-            (lbl for code, lbl in FRIENDLY_OK_MODS if code == cfg.ok_hold_modifier),
-            FRIENDLY_OK_MODS[0][1],
-        )
-        self.var_ok_mod.set(ok_label)
+            ok_act_label = next(
+                (lbl for code, lbl in FRIENDLY_OK_ACTION_OPTIONS if code == cfg.ok_action),
+                FRIENDLY_OK_ACTION_OPTIONS[0][1],
+            )
+            self.var_ok_action.set(ok_act_label)
 
-        scroll_label = next(
-            (lbl for code, lbl in FRIENDLY_SCROLL_OPTIONS if code == cfg.scroll_action),
-            FRIENDLY_SCROLL_OPTIONS[0][1],
-        )
-        self.var_scroll.set(scroll_label)
+            ok_label = next(
+                (lbl for code, lbl in FRIENDLY_OK_MODS if code == cfg.ok_hold_modifier),
+                FRIENDLY_OK_MODS[0][1],
+            )
+            self.var_ok_mod.set(ok_label)
+
+            scroll_label = next(
+                (lbl for code, lbl in FRIENDLY_SCROLL_OPTIONS if code == cfg.scroll_action),
+                FRIENDLY_SCROLL_OPTIONS[0][1],
+            )
+            self.var_scroll.set(scroll_label)
+        finally:
+            self.root.after_idle(lambda: setattr(self, "_syncing_form", False))
 
     def _save_settings(self) -> None:
+        ok_act_raw = self.var_ok_action.get().strip()
+        ok_action = next(
+            (c for c, l in FRIENDLY_OK_ACTION_OPTIONS if l == ok_act_raw), ok_act_raw
+        )
+
         ok_raw = self.var_ok_mod.get().strip()
         ok_code = next((c for c, l in FRIENDLY_OK_MODS if l == ok_raw), ok_raw.upper())
 
@@ -1055,7 +1162,11 @@ class Cricket26BatGUI:
                 "hold_time": float(self.var_hold_time.get().strip()),
                 "cooldown": float(self.var_cooldown.get().strip()),
                 "poll_hz": float(self.var_poll_hz.get().strip()),
+                "ok_action": ok_action,
                 "ok_hold_modifier": ok_code,
+                "auto_power_loft": bool(self.var_auto_loft.get()),
+                "power_loft_multiplier": float(self.var_loft_mult.get().strip()),
+                "suppress_game_inputs": bool(self.var_suppress.get()),
                 "scroll_action": scroll_code,
             }
             new_cfg = cb.save_config_fields(self.config_path, updates)
